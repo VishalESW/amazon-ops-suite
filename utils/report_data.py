@@ -123,6 +123,9 @@ def _totals(asin_rows):
         t["page_views"] += r.get("page_views", 0)
     t["conversion"] = (t["orders"] / t["sessions"]) if t["sessions"] else 0.0
     t["asp"] = (t["sales"] / t["units"]) if t["units"] else 0.0
+    # Session-weighted, the same way the Sales by ASIN TOTAL row computes it.
+    bb = sum(r.get("buy_box", 0) * r.get("sessions", 0) for r in asin_rows.values())
+    t["buy_box"] = (bb / t["sessions"]) if t["sessions"] else 0.0
     return t
 
 
@@ -189,6 +192,8 @@ def _campaigns(rows):
         m = _derive(_ad_metrics(r))
         m["name"] = name
         m["type"] = _campaign_type(r)
+        m["prev_spend"] = _f(_g(r, "spend_comparison"))
+        m["prev_sales"] = _f(_g(r, "sales_comparison"))
         out.append(m)
     out.sort(key=lambda x: x["spend"], reverse=True)
     return out
@@ -329,7 +334,7 @@ def assemble_report(team_id, slug, profile_name, year, month, brand="", progress
                     continue
                 skus.append(sku)
                 # Display SKU: prefer the FBA listing over an "-FBM"/"_FBM" duplicate.
-                is_fbm = sku.upper().endswith(("-FBM", "_FBM"))
+                is_fbm = bool(re.search(r"[-_\s]FBM$", sku, re.I))   # "-FBM", "_FBM", " - FBM"
                 if asin and (asin not in sku_by_asin or not is_fbm):
                     sku_by_asin[asin] = sku
             try:
@@ -374,10 +379,13 @@ def assemble_report(team_id, slug, profile_name, year, month, brand="", progress
 
     cur_tot = _totals(cur_asins)
     prev_tot = _totals(prev_asins)
-    ad_spend = sum(r["ad_spend"] for r in asins)
-    ad_sales = sum(r["ad_sales"] for r in asins)
-    prev_ad_spend = sum(p.get("prev_spend", 0) for p in ad_products.values())
-    prev_ad_sales = sum(p.get("prev_sales", 0) for p in ad_products.values())
+    # Account ad totals on ONE basis — campaign totals (they include Sponsored Brands /
+    # Display spend not tied to a product), matching the Advertising tab and scorecard.
+    src = campaigns or list(ad_products.values())
+    ad_spend = sum(c.get("spend", 0) for c in src)
+    ad_sales = sum(c.get("ad_sales", 0) for c in src)
+    prev_ad_spend = sum(c.get("prev_spend", 0) for c in src)
+    prev_ad_sales = sum(c.get("prev_sales", 0) for c in src)
 
     mk_name, currency = _MARKETS.get(marketplace, (marketplace or "Amazon", ""))
     marketplace_name = mk_name
