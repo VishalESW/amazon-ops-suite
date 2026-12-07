@@ -295,13 +295,20 @@ def _inventory(ws, P, M):
     ws.freeze_panes = "C5"
 
 
-def _subscribe_save(ws, P, money, M, sales_tot_ref, prev_sales):
+def _subscribe_save(ws, P, money, M, sales_tot_ref, prev_sales, SR=None):
+    sns = (SR or {}).get("sns")
+    trend = (SR or {}).get("sns_trend") or {}
     _title(ws, "Subscribe & Save (S&S) Performance", 14)
-    _sub(ws, "Source: Seller Central > Programs > Subscribe & Save > Performance. "
-             "Not available from SP-API/AdLabs — enter the blue cells, or connect Sellerise "
-             "(v2) to fill automatically.")
-    ws.cell(row=3, column=1, value="⚠ S&S figures are blank until entered or Sellerise is "
-                                   "connected.").font = F_NOTE
+    if SR:
+        _sub(ws, "Source: Sellerise Subscribe & Save dashboard (weekly data, may lag up to a week). "
+                 "Active = subscribers at period end; New = new S&S buyers. Cancellations aren't "
+                 "reported, so start-of-month and cancelled are left blank.")
+    else:
+        _sub(ws, "Source: Seller Central > Programs > Subscribe & Save > Performance. "
+                 "Not available from SP-API/AdLabs — enter the blue cells, or connect "
+                 "Sellerise to fill automatically.")
+        ws.cell(row=3, column=1, value="⚠ S&S figures are blank until entered or Sellerise "
+                                       "is connected.").font = F_NOTE
     s = M["sym"].strip()
     ws.cell(row=9, column=1, value="A. By Product").font = F_SEC
     _hdr(ws, 10, ["ASIN", "Product", "Enrolled in S&S?", "Seller Discount %",
@@ -313,13 +320,23 @@ def _subscribe_save(ws, P, money, M, sales_tot_ref, prev_sales):
         r = 11 + i
         _put(ws, r, 1, p["asin"])
         _put(ws, r, 2, p["title"])
-        _put(ws, r, 3, "", font=F_IN)
+        s = (sns or {}).get(p["asin"])
+        _put(ws, r, 3, ("Yes" if s else "No") if sns is not None else "", font=F_IN)
         _put(ws, r, 4, 0, PCT, F_IN)
-        for c in (5, 6, 7, 10):
-            _put(ws, r, c, 0, INT, F_IN)
-        _put(ws, r, 8, f"=E{r}+F{r}-G{r}", INT)
-        _put(ws, r, 9, f"=H{r}-E{r}", '+#,##0;-#,##0;0')
-        _put(ws, r, 11, 0, money, F_IN)
+        if s:   # Sellerise gives end-of-period actives + new buyers (no cancellations)
+            _put(ws, r, 5, None, INT, F_IN)
+            _put(ws, r, 6, int(s["new"]), INT, F_IN)
+            _put(ws, r, 7, None, INT, F_IN)
+            _put(ws, r, 8, int(s["active"]), INT, F_IN)
+            _put(ws, r, 9, None, '+#,##0;-#,##0;0')
+            _put(ws, r, 10, int(s["units"]), INT, F_IN)
+            _put(ws, r, 11, round(s["revenue"], 2), money, F_IN)
+        else:
+            for c in (5, 6, 7, 10):
+                _put(ws, r, c, 0, INT, F_IN)
+            _put(ws, r, 8, f"=E{r}+F{r}-G{r}", INT)
+            _put(ws, r, 9, f"=H{r}-E{r}", '+#,##0;-#,##0;0')
+            _put(ws, r, 11, 0, money, F_IN)
         _put(ws, r, 12, f"=IFERROR(K{r}*D{r}/(1-D{r}),0)", money)
         _put(ws, r, 13, f"=IFERROR(J{r}/{_q('Sales by ASIN')}!F{5 + i},0)", PCT)
         _put(ws, r, 14, f"=IFERROR(G{r}/(E{r}+F{r}),0)", PCT)
@@ -358,9 +375,12 @@ def _subscribe_save(ws, P, money, M, sales_tot_ref, prev_sales):
             _put(ws, r, 6, f"=K{t}", money, F_LINK)
             _put(ws, r, 7, f"={_q('Sales by ASIN')}!G{sales_tot_ref}", money, F_LINK)
         else:
-            for c in (2, 3, 4, 5):
-                _put(ws, r, c, "", INT, F_IN)
-            _put(ws, r, 6, "", money, F_IN)
+            tm = trend.get((yy, mm))
+            _put(ws, r, 2, int(tm["active"]) if tm else "", INT, F_IN)
+            _put(ws, r, 3, int(tm["new"]) if tm else "", INT, F_IN)
+            _put(ws, r, 4, "", INT, F_IN)
+            _put(ws, r, 5, int(tm["units"]) if tm else "", INT, F_IN)
+            _put(ws, r, 6, round(tm["revenue"], 2) if tm else "", money, F_IN)
             _put(ws, r, 7, round(prev_sales, 2) if (i == len(months) - 2 and prev_sales) else "",
                  money, F_IN)
         _put(ws, r, 8, f'=IFERROR(F{r}/G{r},"")', PCT)
@@ -369,11 +389,14 @@ def _subscribe_save(ws, P, money, M, sales_tot_ref, prev_sales):
     return t
 
 
-def _product_pl(ws, P, money, M, ad_p0):
+def _product_pl(ws, P, money, M, ad_p0, SR=None):
+    by_asin = (SR or {}).get("by_asin") or {}
     _title(ws, "Profit & Loss by Product", 16)
-    _sub(ws, "Sales & units link from Sales by ASIN, ad spend from Advertising. Blue/yellow "
-             "cells (returns, FBA fees, product cost) are inputs — fill from your settlement "
-             "report and cost sheet, or connect Sellerise (v2).")
+    _sub(ws, "Sales & units link from Sales by ASIN, ad spend from Advertising. "
+             + ("Returns, refunds, referral & FBA fees and COGS are from Sellerise (blue/yellow "
+                "cells stay editable)." if by_asin else
+                "Blue/yellow cells (returns, FBA fees, product cost) are inputs — fill from "
+                "your settlement report and cost sheet, or connect Sellerise."))
     ws.cell(row=3, column=1, value="Referral fee rate (assumed)").font = F_TOT
     _put(ws, 3, 3, M["referral"], PCT, F_IN, YELLOW)
     s = M["sym"].strip()
@@ -387,15 +410,21 @@ def _product_pl(ws, P, money, M, ad_p0):
         r = 6 + i
         _put(ws, r, 1, p["title"])
         _put(ws, r, 2, p["asin"])
+        s = by_asin.get(p["asin"])
+        su = (s or {}).get("units") or 0
         _put(ws, r, 3, f"={SA}!F{5 + i}", INT, F_LINK)
         _put(ws, r, 4, f"={SA}!G{5 + i}", money, F_LINK)
-        _put(ws, r, 5, 0, INT, F_IN)
-        _put(ws, r, 6, 0, money, F_IN)
-        _put(ws, r, 7, f"=-D{r}*$C$3", money)
-        _put(ws, r, 8, 0, money, F_IN, YELLOW)
+        _put(ws, r, 5, int(s["refund_qty"]) if s else 0, INT, F_IN)
+        _put(ws, r, 6, -round(s["refunds"], 2) if s else 0, money, F_IN)
+        # Actual referral/closing fees from Sellerise; else the assumed-rate formula.
+        _put(ws, r, 7, -round(s["fees"], 2) if s else f"=-D{r}*$C$3", money,
+             F_IN if s else F_CALC)
+        # Unrounded per-unit values so Units x per-unit reproduces Sellerise's totals.
+        cents = money.replace("#,##0", "#,##0.00")
+        _put(ws, r, 8, s["fba"] / su if s and su else 0, cents, F_IN, YELLOW)
         _put(ws, r, 9, f"=-C{r}*H{r}", money)
         _put(ws, r, 10, f"=-{_q('Advertising')}!E{ad_p0 + i}", money, F_LINK)
-        _put(ws, r, 11, 0, money, F_IN, YELLOW)
+        _put(ws, r, 11, s["cog"] / su if s and su and s["cog"] else 0, cents, F_IN, YELLOW)
         _put(ws, r, 12, f"=-C{r}*K{r}", money)
         _put(ws, r, 13, f"=D{r}+F{r}+G{r}+I{r}+J{r}+L{r}", money)
         _put(ws, r, 14, f"=IFERROR(M{r}/D{r},0)", PCT)
@@ -419,22 +448,29 @@ def _product_pl(ws, P, money, M, ad_p0):
     return t
 
 
-def _payout(ws, money, M, pl_tot):
+def _payout(ws, money, M, pl_tot, SR=None):
+    acc = (SR or {}).get("account") or {}
+    src = "Sellerise" if acc else "input"
     _title(ws, "Account-level Profit & Settlement", 5)
-    _sub(ws, "Source: Payments > Date Range Report. Product lines link from Product P&L; blue "
-             "lines are inputs from your settlement report (or Sellerise in v2).")
+    _sub(ws, "Product lines link from Product P&L. "
+             + ("Promotions, storage fees and reimbursements are from Sellerise; blue lines stay "
+                "editable." if acc else
+                "Blue lines are inputs from your settlement report (or connect Sellerise)."))
     _hdr(ws, 4, [f"Line Item", f"Amount ({M['sym'].strip()})", "% of Sales", "Notes"])
     PL = _q("Product P&L")
     lines = [
         ("Gross Product Sales", f"={PL}!D{pl_tot}", True, "From Product P&L"),
         ("Shipping / Gift-wrap Credits", 0, False, ""),
-        ("Promotional Rebates", 0, False, "Coupons + deals"),
+        ("Promotional Rebates", -round(acc.get("promos", 0), 2), False,
+         f"Coupons + deals ({src})"),
         ("Refunds", f"={PL}!F{pl_tot}", True, "From Product P&L"),
         ("Amazon Referral Fees", f"={PL}!G{pl_tot}", True, "From Product P&L"),
         ("FBA + Closing Fees", f"={PL}!I{pl_tot}", True, "From Product P&L"),
-        ("FBA Storage Fees", 0, False, "Monthly + aged inventory surcharge"),
+        ("FBA Storage Fees", -round(acc.get("storage", 0), 2), False,
+         f"Monthly + aged inventory surcharge ({src})"),
         ("Advertising Spend", f"={PL}!J{pl_tot}", True, "From Product P&L"),
-        ("Reimbursements", 0, False, "Lost / damaged inventory"),
+        ("Reimbursements", round(acc.get("reimbursements", 0), 2), False,
+         f"Lost / damaged inventory ({src})"),
         ("Tax adjustments (GST / TCS / TDS / sales tax)", 0, False, "Confirm with accountant"),
     ]
     for i, (label, val, linked, note) in enumerate(lines):
@@ -453,6 +489,15 @@ def _payout(ws, money, M, pl_tot):
     _total_row(ws, 17, 4, "NET PROFIT")
     _put(ws, 17, 2, "=B15+B16", money, F_TOT, TOT_BG)
     _put(ws, 17, 3, "=IFERROR(B17/$B$5,0)", PCT, F_TOT, TOT_BG)
+    if acc:
+        _put(ws, 19, 1, "Reference: actual settlement deposits this month (Sellerise)")
+        _put(ws, 19, 2, round(acc.get("payout_deposits", 0), 2), money, F_IN)
+        _put(ws, 19, 4, "By deposit date — settlement timing differs from order-date sales",
+             font=F_NOTE)
+        if acc.get("not_all_cog"):
+            ws.cell(row=20, column=1, value="⚠ Sellerise flags COGS as incomplete for some "
+                                            "products — check COGS / Unit in Product P&L."
+                    ).font = F_NOTE
     _widths(ws, {"A": 42, "B": 16, "C": 11, "D": 38})
 
 
@@ -759,8 +804,18 @@ def _highlights(data, M):
     if not M.get("has_spapi"):
         out.append("No SP-API seller account matched this ads profile — sales, traffic and "
                    "inventory are empty. Connect the seller account in Inventory to fill them.")
-    out.append("Subscribe & Save, settlement fees and product cost are not in SP-API/AdLabs — "
-               "enter them in the blue/yellow cells, or connect Sellerise (v2).")
+    SR = data.get("sellerise")
+    if SR and SR.get("sns"):
+        act = sum(s["active"] for s in SR["sns"].values())
+        rev = sum(s["revenue"] for s in SR["sns"].values())
+        out.append(f"Subscribe & Save: {act:,.0f} active subscribers, {sym}{rev:,.0f} S&S revenue "
+                   "(Sellerise).")
+    if SR and (SR.get("account") or {}).get("not_all_cog"):
+        out.append("COGS is incomplete in Sellerise for some products — net profit is "
+                   "overstated until product costs are set.")
+    if not SR:
+        out.append("Subscribe & Save, settlement fees and product cost are not in SP-API/AdLabs "
+                   "— enter them in the blue/yellow cells, or connect Sellerise.")
     return out[:6]
 
 
@@ -909,10 +964,11 @@ def build_monthly_report(data, output_path):
     ad_a_tot, ad_p0, _ad_b_tot = _advertising(ws["Advertising"], P, data["campaigns"],
                                               data["search_terms"], money, M)
     _inventory(ws["Inventory"], P, M)
+    SR = data.get("sellerise")
     sns_t = _subscribe_save(ws["Subscribe & Save"], P, money, M, sa_t,
-                            data.get("prev", {}).get("sales", 0))
-    pl_t = _product_pl(ws["Product P&L"], P, money, M, ad_p0)
-    _payout(ws["Profit & Payout"], money, M, pl_t)
+                            data.get("prev", {}).get("sales", 0), SR)
+    pl_t = _product_pl(ws["Product P&L"], P, money, M, ad_p0, SR)
+    _payout(ws["Profit & Payout"], money, M, pl_t, SR)
     pp_t = _product_performance(ws["Product Performance"], P, money, M, ad_p0, sns_t)
     _summary(wb, ws["Summary"], data, money, M, P, d_len, (sa_t, ad_a_tot, sns_t, pl_t, pp_t))
     _action_log(ws["Action Log"], data, M)

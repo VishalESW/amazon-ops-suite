@@ -16,6 +16,14 @@ import re
 from datetime import date, datetime, timezone
 
 _PROFILE_ID_RE = re.compile(r"Profile ID:\s*(\d+)")
+_MARKETS = {  # marketplace id -> (display name, currency)
+    "ATVPDKIKX0DER": ("Amazon.com", "USD"), "A2EUQ1WTGCTBG2": ("Amazon.ca", "CAD"),
+    "A1AM78C64UM0Y8": ("Amazon.com.mx", "MXN"), "A2Q3Y263D00KWC": ("Amazon.com.br", "BRL"),
+    "A1F83G8C2ARO7P": ("Amazon.co.uk", "GBP"), "A1PA6795UKMFR9": ("Amazon.de", "EUR"),
+    "A13V1IB3VIYZZH": ("Amazon.fr", "EUR"), "APJ6JRA9NG5V4": ("Amazon.it", "EUR"),
+    "A1RKKUPIHCS9HS": ("Amazon.es", "EUR"), "A21TJRUUN4KGV": ("Amazon.in", "INR"),
+    "A39IBJ37TRP1C6": ("Amazon.com.au", "AUD"), "A1VC38T7YXB528": ("Amazon.co.jp", "JPY"),
+}
 _MONTHS = ["", "January", "February", "March", "April", "May", "June", "July",
            "August", "September", "October", "November", "December"]
 
@@ -371,10 +379,18 @@ def assemble_report(team_id, slug, profile_name, year, month, brand="", progress
     prev_ad_spend = sum(p.get("prev_spend", 0) for p in ad_products.values())
     prev_ad_sales = sum(p.get("prev_sales", 0) for p in ad_products.values())
 
-    marketplace_name = {"A21TJRUUN4KGV": "Amazon.in", "ATVPDKIKX0DER": "Amazon.com",
-                        "A1F83G8C2ARO7P": "Amazon.co.uk"}.get(marketplace, marketplace or "Amazon")
-    currency = {"A21TJRUUN4KGV": "INR", "ATVPDKIKX0DER": "USD",
-                "A1F83G8C2ARO7P": "GBP"}.get(marketplace, "")
+    mk_name, currency = _MARKETS.get(marketplace, (marketplace or "Amazon", ""))
+    marketplace_name = mk_name
+
+    # --- Sellerise (S&S, fees/COGS/refunds, payout lines) if connected ------
+    sellerise = None
+    try:
+        from utils.sellerise_data import fetch_sellerise
+        sellerise = fetch_sellerise(meta_store or re.sub(r"\s*\(.*\)$", "", profile_name),
+                                    marketplace or "ATVPDKIKX0DER", currency or "USD",
+                                    year, month, progress=progress)
+    except Exception as e:  # noqa: BLE001 — Sellerise is enrichment; never fail the report
+        note(f"Sellerise skipped: {e}")
 
     return {
         "meta": {
@@ -387,6 +403,7 @@ def assemble_report(team_id, slug, profile_name, year, month, brand="", progress
         },
         "asins": asins, "daily": daily,
         "campaigns": campaigns, "ad_products": ad_products, "search_terms": search_terms,
+        "sellerise": sellerise,
         "totals": {**cur_tot, "ad_spend": ad_spend, "ad_sales": ad_sales},
         "prev": {**prev_tot, "ad_spend": prev_ad_spend, "ad_sales": prev_ad_sales},
     }
