@@ -101,10 +101,13 @@ def fetch_sellerise(account, marketplace_id, currency, year, month, progress=Non
     # --- per-ASIN fees / COGS / refunds (paginated; summary rows can repeat) ---
     note("Loading fees, COGS & refunds (Sellerise)…")
     offset = 0
-    for _ in range(20):
+    for _ in range(40):
+        # activeOnly=false: Sellerise otherwise drops products it marks inactive even
+        # when they sold this month (their fees would fall back to the assumed rate).
         p = call("get_products", mode="top", metric="revenue", include="finance",
-                 limit=100, offset=offset)
-        for r in _mine(_table(p, "salesProfitSummaryByAsin"), account):
+                 limit=100, offset=offset, activeOnly=False)
+        summary = _mine(_table(p, "salesProfitSummaryByAsin"), account)
+        for r in summary:
             asin = (r.get("asin") or "").upper()
             if asin and asin not in out["by_asin"]:
                 out["by_asin"][asin] = {
@@ -112,11 +115,14 @@ def fetch_sellerise(account, marketplace_id, currency, year, month, progress=Non
                     "fba": _f(r.get("fba")), "cog": _f(r.get("cog")),
                     "refunds": _f(r.get("refunds")), "refund_qty": _f(r.get("refundAmount")),
                     "promos": _f(r.get("promos"))}
-        more = ((p.get("page") or {}).get("hasMore")
+        page = p.get("page") or {}
+        more = (page.get("hasMore")
                 or ((p.get("salesProfitSummaryByAsin") or {}).get("coverage") or {}).get("pageHasMore"))
-        if not more:
+        # Advance by what the server actually returned (it may cap `limit`).
+        step = int(page.get("returned") or len((p.get("rows") or [])) or 0)
+        if not more or step <= 0:
             break
-        offset += 100
+        offset += step
 
     # --- account-level payout lines ---
     note("Loading settlement & reimbursements (Sellerise)…")
