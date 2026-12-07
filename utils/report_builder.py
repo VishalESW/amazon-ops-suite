@@ -315,7 +315,7 @@ def _inventory(ws, P, M):
     ws.freeze_panes = "C5"
 
 
-def _subscribe_save(ws, P, money, M, sales_tot_ref, prev_sales, SR=None):
+def _subscribe_save(ws, P, money, M, sales_tot_ref, prev_sales, SR=None, trend_sales=None):
     sns = (SR or {}).get("sns")
     trend = (SR or {}).get("sns_trend") or {}
     _title(ws, "Subscribe & Save (S&S) Performance", 14)
@@ -342,7 +342,9 @@ def _subscribe_save(ws, P, money, M, sales_tot_ref, prev_sales, SR=None):
         _put(ws, r, 2, p["title"])
         sn = (sns or {}).get(p["asin"])     # not `s` — that holds the currency symbol
         _put(ws, r, 3, ("Yes" if sn else "No") if sns is not None else "", font=F_IN)
-        _put(ws, r, 4, 0, PCT, F_IN)
+        # Sellerise doesn't report the seller-funded discount: leave it for the user
+        # rather than claim 0%.
+        _put(ws, r, 4, None if sn else 0, PCT, F_IN)
         if sn:  # Sellerise gives end-of-period actives + new buyers (no cancellations)
             _put(ws, r, 5, None, INT, F_IN)
             _put(ws, r, 6, int(sn["new"]), INT, F_IN)
@@ -359,7 +361,8 @@ def _subscribe_save(ws, P, money, M, sales_tot_ref, prev_sales, SR=None):
             _put(ws, r, 11, 0, money, F_IN)
         _put(ws, r, 12, f"=IFERROR(K{r}*D{r}/(1-D{r}),0)", money)
         _put(ws, r, 13, f"=IFERROR(J{r}/{_q('Sales by ASIN')}!F{5 + i},0)", PCT)
-        _put(ws, r, 14, f"=IFERROR(G{r}/(E{r}+F{r}),0)", PCT)
+        # Per-product cancellations aren't reported by Sellerise: no rate, not 0%.
+        _put(ws, r, 14, None if sn else f"=IFERROR(G{r}/(E{r}+F{r}),0)", PCT)
     a, b, t = 11, 10 + len(P), 11 + len(P)
     _total_row(ws, t, 14)
     _put(ws, t, 3, f'=COUNTIF(C{a}:C{b},"Yes")&" of {len(P)} enrolled"', font=F_TOT, fill=TOT_BG)
@@ -367,9 +370,30 @@ def _subscribe_save(ws, P, money, M, sales_tot_ref, prev_sales, SR=None):
         _put(ws, t, c, f"=SUM({col}{a}:{col}{b})", money if c in (11, 12) else INT, F_TOT, TOT_BG)
     _put(ws, t, 13, f"=IFERROR(J{t}/{_q('Sales by ASIN')}!F{sales_tot_ref},0)", PCT, F_TOT, TOT_BG)
     _put(ws, t, 14, f"=IFERROR(G{t}/(E{t}+F{t}),0)", PCT, F_TOT, TOT_BG)
+    y, mth = M["year"], M["month"]
+    py_, pm_ = (y - 1, 12) if mth == 1 else (y, mth - 1)
+    prev_tm = trend.get((py_, pm_))
+    listed_active = sum(int(x["active"]) for a, x in (sns or {}).items()
+                        if a in {p["asin"] for p in P})
+    cur_tm = trend.get((y, mth))
+    # Only when the account-wide trend agrees with this table (all S&S products are
+    # listed) — otherwise start/cancelled would mix two different bases.
+    implied = bool(sns) and bool(prev_tm) and (
+        cur_tm is None or abs(int(cur_tm["active"]) - listed_active) <= max(2, 0.01 * listed_active))
+    if implied:
+        # Account level: start = last month's active subscribers; cancelled is implied
+        # (start + new − end) because Sellerise has no cancellation data.
+        _put(ws, t, 5, int(prev_tm["active"]), INT, F_TOT, TOT_BG)
+        _put(ws, t, 7, f"=MAX(0,E{t}+F{t}-H{t})", INT, F_TOT, TOT_BG)
+        _put(ws, t, 9, f"=H{t}-E{t}", '+#,##0;-#,##0;0', F_TOT, TOT_BG)
+    elif sns:   # no start/cancel data: blank, not a misleading 0
+        for c in (5, 7, 9, 14):
+            _put(ws, t, c, None, INT, F_TOT, TOT_BG)
     ws.cell(row=t + 1, column=1, value="Note: S&S revenue is already included in Ordered Sales; "
                                        "'Discount Given' is informational and not deducted again "
-                                       "in the P&L.").font = F_NOTE
+                                       "in the P&L." + (" Start-of-month and cancelled are "
+                                       "account totals (cancelled = start + new − end)."
+                                       if implied else "")).font = F_NOTE
     # B. 6-month trend
     rt = t + 3
     ws.cell(row=rt, column=1, value="B. 6-Month Trend").font = F_SEC
@@ -390,21 +414,25 @@ def _subscribe_save(ws, P, money, M, sales_tot_ref, prev_sales, SR=None):
         if i == len(months) - 1:      # current month links the S&S table
             _put(ws, r, 2, f"=H{t}", INT, F_LINK)
             _put(ws, r, 3, f"=F{t}", INT, F_LINK)
-            _put(ws, r, 4, f"=G{t}", INT, F_LINK)
+            _put(ws, r, 4, f"=G{t}" if (implied or not sns) else "", INT, F_LINK)
             _put(ws, r, 5, f"=J{t}", INT, F_LINK)
             _put(ws, r, 6, f"=K{t}", money, F_LINK)
             _put(ws, r, 7, f"={_q('Sales by ASIN')}!G{sales_tot_ref}", money, F_LINK)
         else:
             tm = trend.get((yy, mm))
+            prior = trend.get(months[i - 1]) if i else None
             _put(ws, r, 2, int(tm["active"]) if tm else "", INT, F_IN)
             _put(ws, r, 3, int(tm["new"]) if tm else "", INT, F_IN)
-            _put(ws, r, 4, "", INT, F_IN)
+            # implied cancellations = prior month's actives + new − this month's actives
+            _put(ws, r, 4, max(0, int(prior["active"] + tm["new"] - tm["active"]))
+                 if (tm and prior) else "", INT, F_IN)
             _put(ws, r, 5, int(tm["units"]) if tm else "", INT, F_IN)
             _put(ws, r, 6, round(tm["revenue"], 2) if tm else "", money, F_IN)
             if i == len(months) - 2:      # previous month = Summary's prior-month sales
                 _put(ws, r, 7, "=Summary!F12", money, F_LINK)
             else:
-                _put(ws, r, 7, "", money, F_IN)
+                ts = (trend_sales or {}).get(f"{yy:04d}-{mm:02d}")
+                _put(ws, r, 7, round(ts, 2) if ts else "", money, F_IN)
         _put(ws, r, 8, f'=IFERROR(F{r}/G{r},"")', PCT)
     _widths(ws, {"A": 13, "B": 30, "C": 14, "D": 11, "E": 16, "F": 13, "G": 13, "H": 16,
                  "I": 10, "J": 12, "K": 14, "L": 14, "M": 13, "N": 12})
@@ -584,11 +612,12 @@ def _product_performance(ws, P, money, M, ad_p0, sns_t):
         _put(ws, r, 21, f"={INV}!J{iv}", None, F_LINK)
         _put(ws, r, 22, f"={PL}!M{pl}", money, F_LINK)
         _put(ws, r, 23, f"={PL}!N{pl}", PCT, F_LINK)
-        _put(ws, r, 24, (f'=IF(U{r}="OUT OF STOCK","Restock urgently",IF(U{r}="RESTOCK NOW",'
+        _put(ws, r, 24, (f'=IF(U{r}="{NO_SKU}","Check listing – no FBA SKU",'
+                         f'IF(U{r}="OUT OF STOCK","Restock urgently",IF(U{r}="RESTOCK NOW",'
                          f'"Send inbound shipment",IF(L{r}>0.35,"Cut ad bids – ACoS high",'
                          f'IF(R{r}>0.05,"Check returns / packaging",IF({SS}!C{ss}="No",'
                          f'"Enrol in Subscribe & Save",IF(E{r}<-0.05,"Investigate sales drop",'
-                         f'"On track – scale up"))))))'))
+                         f'"On track – scale up")))))))'))
     _total_row(ws, t, 24)
     a, b = 6, 5 + n
     for c, col, fmt in ((3, "C", money), (4, "D", money), (6, "F", INT), (7, "G", INT),
@@ -992,7 +1021,7 @@ def build_monthly_report(data, output_path):
     _inventory(ws["Inventory"], P, M)
     SR = data.get("sellerise")
     sns_t, sns_rt = _subscribe_save(ws["Subscribe & Save"], P, money, M, sa_t,
-                            data.get("prev", {}).get("sales", 0), SR)
+                            data.get("prev", {}).get("sales", 0), SR, data.get("trend_sales"))
     pl_t = _product_pl(ws["Product P&L"], P, money, M, ad_p0, SR)
     _payout(ws["Profit & Payout"], money, M, pl_t, SR, (ad_a_tot, ad_b_tot))
     pp_t = _product_performance(ws["Product Performance"], P, money, M, ad_p0, sns_t)

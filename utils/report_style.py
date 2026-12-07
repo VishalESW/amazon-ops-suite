@@ -95,7 +95,9 @@ def _bar(ws, data_col, hdr_row, first, last, cat_col, title, color, anchor,
     ch.x_axis.tickLblPos = "low"            # names at the left edge, clear of negative bars
     if horizontal:
         ch.x_axis.scaling.orientation = "maxMin"     # first product at the top...
-        ch.y_axis.crosses = "max"                    # ...value axis stays at the bottom
+        # Excel stores "vertical axis crosses at maximum category" on the CATEGORY
+        # axis; with the reversed order that puts the value axis at the bottom.
+        ch.x_axis.crosses = "max"
         ch.height = max(7.5, 0.55 * (last - first + 1) + 2)   # room for every label
     ws.add_chart(ch, anchor)
 
