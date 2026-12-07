@@ -64,6 +64,18 @@ def create_app():
             "current_email": getattr(g, "user_email", None),
         }
 
+    @app.after_request
+    def _no_store_downloads(resp):
+        # Generated files reuse names (e.g. '<Account> - Amazon Monthly Report - Oct
+        # 2026.xlsx'); Cloudflare caches .xlsx by extension and kept serving the first
+        # copy. Never let an edge/browser cache store a file download.
+        if "attachment" in (resp.headers.get("Content-Disposition") or ""):
+            resp.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
+            resp.headers["Pragma"] = "no-cache"
+            resp.headers["CDN-Cache-Control"] = "no-store"
+            resp.headers["Cloudflare-CDN-Cache-Control"] = "no-store"
+        return resp
+
     @app.before_request
     def _auth_gate():
         if not cfg.AUTH_ENABLED:
