@@ -13,7 +13,7 @@ builder consumes — see `assemble_report`.
 
 import calendar
 import re
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 
 _PROFILE_ID_RE = re.compile(r"Profile ID:\s*(\d+)")
 _MARKETS = {  # marketplace id -> (display name, currency)
@@ -302,6 +302,7 @@ def assemble_report(team_id, slug, profile_name, year, month, brand="", progress
     # --- SP-API (sales/traffic + inventory) via the matched account ---------
     acct = _match_spapi_account(profile_name, brand)
     cur_asins, prev_asins, daily, fba_rows, sku_by_asin = {}, {}, [], [], {}
+    trend_sales = {}      # "YYYY-MM" -> ordered sales, for the S&S 6-month trend
     meta_store, marketplace, currency = profile_name, "", ""
     if acct:
         note(f"Matched SP-API account: {acct.get('name')}")
@@ -321,6 +322,20 @@ def assemble_report(team_id, slug, profile_name, year, month, brand="", progress
                 prev_asins = _parse_sales_by_asin(client.fetch_sales_traffic_range(p_start, p_end))
             except Exception:  # noqa: BLE001 — comparison is best-effort
                 prev_asins = {}
+            # Months 2-5 back (one by-date report) so the S&S trend has total sales.
+            ty, tm = py, pm
+            for _ in range(4):
+                ty, tm = _prev_month(ty, tm)
+            note("Loading earlier months for the S&S trend…")
+            try:
+                t_start = _month_bounds(ty, tm)[0]
+                t_end = p_start - timedelta(days=1)
+                for d in _parse_daily(client.fetch_sales_traffic_range(t_start, t_end)):
+                    key = (d.get("date") or "")[:7]
+                    if key:
+                        trend_sales[key] = trend_sales.get(key, 0.0) + d.get("sales", 0.0)
+            except Exception:  # noqa: BLE001 — trend sales are best-effort
+                trend_sales = {}
             note("Loading listings + FBA inventory (SP-API)…")
             try:
                 listings = client.fetch_tsv_report(spapi_client.RT_OPEN_LISTINGS)
@@ -412,6 +427,7 @@ def assemble_report(team_id, slug, profile_name, year, month, brand="", progress
         "asins": asins, "daily": daily,
         "campaigns": campaigns, "ad_products": ad_products, "search_terms": search_terms,
         "sellerise": sellerise,
+        "trend_sales": trend_sales,
         "totals": {**cur_tot, "ad_spend": ad_spend, "ad_sales": ad_sales},
         "prev": {**prev_tot, "ad_spend": prev_ad_spend, "ad_sales": prev_ad_sales},
     }
