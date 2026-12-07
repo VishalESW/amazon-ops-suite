@@ -162,9 +162,11 @@ def create_app():
                 return jsonify({"success": False, "error": "Invalid path"}), 400
             if not os.path.exists(filepath):
                 return jsonify({"success": False, "error": "File not found"}), 404
+            import mimetypes
             return send_file(
                 filepath,
-                mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                mimetype=(mimetypes.guess_type(safe)[0]
+                          or "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
                 as_attachment=True,
                 download_name=safe,
             )
