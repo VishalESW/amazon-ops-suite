@@ -393,6 +393,23 @@ class SpApiClient:
         )
         return json.loads(text)
 
+    def fetch_sales_traffic_range(self, start, end):
+        """GET_SALES_AND_TRAFFIC_REPORT for an explicit [start, end] date range
+        (datetime.date). One call returns BOTH salesAndTrafficByDate and
+        salesAndTrafficByAsin, so it covers the monthly report's Daily Trend and
+        Sales-by-ASIN sheets at once. `end` is clamped to 2 days ago (Amazon marks
+        not-yet-final days FATAL)."""
+        safe_end = datetime.now(timezone.utc).date() - timedelta(days=2)
+        if end > safe_end:
+            end = safe_end
+        text = self.run_report(
+            RT_SALES_TRAFFIC,
+            data_start=f"{start.isoformat()}T00:00:00Z",
+            data_end=f"{end.isoformat()}T00:00:00Z",
+            report_options={"asinGranularity": "CHILD", "dateGranularity": "DAY"},
+        )
+        return json.loads(text)
+
 
 def resolve_endpoint_and_marketplace(refresh_token, preferred_region="NA"):
     """Find the seller's actual region + marketplace by probing participations.
