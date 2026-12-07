@@ -1,0 +1,117 @@
+{% extends "base.html" %}
+{% set active = 'report' %}
+{% block title %}Monthly Report{% endblock %}
+{% block content %}
+<div class="flex flex-wrap items-start justify-between gap-4">
+  <div>
+    <h1 class="text-2xl font-bold tracking-tight">Amazon Monthly Report</h1>
+    <p class="mt-1 text-sm text-muted-foreground">Pick an account and month to generate the 11-sheet monthly performance workbook. Sales, traffic and inventory come from SP-API, ads from AdLabs. Subscribe &amp; Save, settlement and product cost are editable input cells (Sellerise connect coming next).</p>
+  </div>
+  <span class="inline-flex items-center gap-2 rounded-full border border-border bg-card px-3 py-1 text-xs font-medium text-muted-foreground">
+    <span id="adlabsDot" class="h-1.5 w-1.5 rounded-full bg-warning"></span> AdLabs + SP-API
+  </span>
+</div>
+
+<div class="mt-6 rounded-xl border border-border bg-card shadow-soft p-5">
+  <div class="grid gap-4 sm:grid-cols-3">
+    <div class="sm:col-span-2">
+      <label class="block text-xs font-medium text-muted-foreground mb-1.5">Account (AdLabs ads profile — SP-API seller account is matched automatically)</label>
+      <select id="profile" onchange="showProfileMeta()" class="w-full rounded-md border border-input bg-background px-3 py-2 text-sm"><option value="">Loading profiles…</option></select>
+      <p id="profileMeta" class="mt-1.5 text-xs text-muted-foreground"></p>
+    </div>
+    <div>
+      <label class="block text-xs font-medium text-muted-foreground mb-1.5">Month</label>
+      <input id="month" type="month" value="{{ default_month }}" max="{{ max_month }}" class="w-full rounded-md border border-input bg-background px-3 py-2 text-sm">
+    </div>
+  </div>
+  <div class="mt-4 flex items-center gap-3">
+    <button id="genBtn" onclick="generate()" class="rounded-md bg-primary px-4 py-2 text-sm font-semibold text-primary-foreground hover:opacity-90 disabled:opacity-50">Generate report</button>
+    <div id="progress" class="hidden items-center gap-2 text-sm"><span id="progressMsg">Working…</span></div>
+  </div>
+</div>
+
+<div class="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border bg-card shadow-soft px-5 py-3">
+  <div class="text-sm">
+    <span class="font-semibold">Sellerise</span>
+    <span id="srState" class="ml-2 text-xs text-muted-foreground">Checking…</span>
+    <p class="text-xs text-muted-foreground">Fills Subscribe &amp; Save, settlement and fees. One login covers all accounts linked in Sellerise.</p>
+  </div>
+  <div class="flex gap-2">
+    <a id="srConnect" href="/report/sellerise/connect" class="hidden rounded-md border border-input bg-background px-3 py-1.5 text-sm font-semibold hover:bg-accent">Connect Sellerise</a>
+    <button id="srDisconnect" onclick="srDisconnect()" class="hidden rounded-md border border-input bg-background px-3 py-1.5 text-sm hover:bg-accent">Disconnect</button>
+  </div>
+</div>
+
+<div id="resultCard" class="mt-6 hidden rounded-xl border border-success/40 bg-success/10 p-5">
+  <div class="flex flex-wrap items-center justify-between gap-3">
+    <div>
+      <p class="text-sm font-semibold">Report ready</p>
+      <p id="resName" class="text-xs text-muted-foreground"></p>
+      <p id="resStats" class="mt-1 text-sm"></p>
+    </div>
+    <a id="resLink" class="rounded-md bg-primary px-4 py-2 text-sm font-semibold text-primary-foreground hover:opacity-90">Download .xlsx</a>
+  </div>
+  <ul id="resWarn" class="mt-3 list-disc pl-5 text-xs text-warning"></ul>
+</div>
+{% endblock %}
+{% block scripts %}
+<script>
+let PROFILES=[];
+function esc(s){ return String(s ?? '').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])); }
+function setMsg(m){ document.getElementById('progressMsg').textContent=m; }
+function showProg(on){ const p=document.getElementById('progress'); p.classList.toggle('hidden',!on); p.classList.toggle('flex',on); }
+function showProfileMeta(){ const i=document.getElementById('profile').value; const el=document.getElementById('profileMeta');
+  if(i===''||!PROFILES[+i]){ el.textContent=''; return; } const p=PROFILES[+i]; el.textContent=[p.brand,p.country,p.currency].filter(Boolean).join(' · '); }
+async function loadProfiles(){
+  try{ const res=await fetch('/ads/profiles').then(r=>r.json());
+    if(!res.success) return profErr(res.error);
+    if(res.profiles){ populate(res.profiles); return; } pollProf(res.job_id);
+  }catch(e){ profErr('Network error'); } }
+function profErr(m){ document.getElementById('profile').innerHTML='<option value="">Couldn’t load profiles</option>'; document.getElementById('adlabsDot').className='h-1.5 w-1.5 rounded-full bg-danger'; document.getElementById('profileMeta').innerHTML=`<span class="text-danger">${esc(m||'Error')}</span> · <button onclick="loadProfiles()" class="underline">Retry</button>`; }
+function populate(list){ PROFILES=list||[]; const sel=document.getElementById('profile'); sel.innerHTML=''; const byTeam={};
+  PROFILES.forEach((p,i)=>{ (byTeam[p.team_name]=byTeam[p.team_name]||[]).push({...p,i}); });
+  Object.entries(byTeam).forEach(([t,ps])=>{ const og=document.createElement('optgroup'); og.label=t; ps.forEach(p=>{ const o=document.createElement('option'); o.value=p.i; o.textContent=`${p.name} (${p.country})`; og.appendChild(o); }); sel.appendChild(og); });
+  document.getElementById('adlabsDot').className='h-1.5 w-1.5 rounded-full bg-success'; showProfileMeta(); }
+async function pollProf(id){ try{ const s=await fetch(`/ads/profiles/${id}`).then(r=>r.json()); if(!s.success||s.state==='error') return profErr(s.message||s.error);
+  if(s.state==='done'){ const d=await fetch(`/ads/profiles/${id}/data`).then(r=>r.json()); populate(d.profiles||[]); return; } setTimeout(()=>pollProf(id),1500);}catch(e){ setTimeout(()=>pollProf(id),2000);} }
+loadProfiles();
+
+async function srStatus(){
+  try{ const r=await fetch('/report/sellerise/status').then(r=>r.json());
+    document.getElementById('srState').textContent=r.connected?'● Connected':'Not connected';
+    document.getElementById('srState').className='ml-2 text-xs '+(r.connected?'text-success':'text-muted-foreground');
+    document.getElementById('srConnect').classList.toggle('hidden',!!r.connected);
+    document.getElementById('srDisconnect').classList.toggle('hidden',!r.connected);
+  }catch(e){ document.getElementById('srState').textContent='Status unavailable'; } }
+async function srDisconnect(){ await fetch('/report/sellerise/disconnect',{method:'POST'}); srStatus(); }
+srStatus();
+
+function fail(m){ showProg(false); document.getElementById('genBtn').disabled=false; toast(m,'error'); }
+async function generate(){
+  const i=document.getElementById('profile').value; if(i===''){ toast('Pick an account first','error'); return; }
+  const p=PROFILES[+i];
+  document.getElementById('genBtn').disabled=true; document.getElementById('resultCard').classList.add('hidden'); showProg(true); setMsg('Starting…');
+  let res; try{ res=await fetch('/report/generate',{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({team_id:p.team_id, slug:p.slug, profile_name:p.name, brand:p.brand||'', month:document.getElementById('month').value})}).then(r=>r.json()); }
+  catch(e){ return fail('Network error'); }
+  if(!res.success) return fail(res.error||'Failed'); poll(res.job_id);
+}
+async function poll(id){
+  try{ const s=await fetch(`/report/generate/${id}`).then(r=>r.json());
+    if(!s.success) return fail(s.error); setMsg(s.message||'…');
+    if(s.state==='error') return fail(s.message||'Report failed');
+    if(s.state==='done'){
+      const d=await fetch(`/report/generate/${id}/data`).then(r=>r.json());
+      showProg(false); document.getElementById('genBtn').disabled=false;
+      const st=d.stats||{}, cur=(d.meta&&d.meta.currency)||'';
+      document.getElementById('resName').textContent=d.filename;
+      document.getElementById('resStats').textContent=`Sales ${cur} ${Math.round(st.sales||0).toLocaleString()} · ${st.units||0} units · Ad spend ${cur} ${Math.round(st.ad_spend||0).toLocaleString()} · ACoS ${((st.acos||0)*100).toFixed(1)}% · ${st.products||0} products`;
+      document.getElementById('resLink').href=`/download/${encodeURIComponent(d.filename)}`;
+      document.getElementById('resWarn').innerHTML=(d.warnings||[]).map(w=>`<li>${esc(w)}</li>`).join('');
+      document.getElementById('resultCard').classList.remove('hidden');
+      return; }
+    setTimeout(()=>poll(id),2500);
+  }catch(e){ setTimeout(()=>poll(id),3000); }
+}
+</script>
+{% endblock %}
