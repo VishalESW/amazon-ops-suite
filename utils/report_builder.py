@@ -231,6 +231,12 @@ def _advertising(ws, P, C, S, money, M):
     _hdr(ws, 4, ["Campaign", "Type"] + cols)
     camps = C or [{"name": "No campaign data", "type": "", "impressions": 0, "clicks": 0,
                    "spend": 0, "ad_sales": 0, "ad_orders": 0}]
+    if len(camps) > 15:   # keep the tab readable; the rest roll into one row so totals hold
+        rest = camps[15:]
+        other = {"name": f"All other campaigns ({len(rest)})", "type": "Mixed"}
+        for k in ("impressions", "clicks", "spend", "ad_sales", "ad_orders"):
+            other[k] = sum(c.get(k, 0) for c in rest)
+        camps = camps[:15] + [other]
     for i, m in enumerate(camps):
         _ad_row(ws, 5 + i, m["name"], m.get("type", ""), m, money)
     a_tot = 5 + len(camps)
@@ -914,6 +920,8 @@ def build_monthly_report(data, output_path):
 
     for sh in wb.worksheets:
         sh.sheet_view.showGridLines = False
+    # Formulas are written without cached values; force Excel to compute on open.
+    wb.calculation.fullCalcOnLoad = True
     wb.active = 0
     wb.save(output_path)
     return output_path

@@ -202,17 +202,30 @@ def _search_terms(rows, limit=15):
 
 # ----------------------------------------------------------- inventory -------
 
-def _inventory(fba_rows, units_by_asin, restock_days=30):
-    """Per-ASIN stock sheet rows from FBA summaries + month units for velocity."""
-    out = {}
+def _inventory(fba_rows, units_by_asin, restock_days=30, sku_by_asin=None):
+    """Per-ASIN stock sheet rows from FBA summaries + month units for velocity.
+    Stock is summed across an ASIN's SKUs, deduped by FNSKU (an '-FBM' duplicate
+    listing shares the FNSKU and must not double-count)."""
+    sku_by_asin = sku_by_asin or {}
+    agg, seen = {}, set()
     for r in fba_rows:
         asin = (r.get("asin") or "").strip().upper()
         if not asin:
             continue
-        avail = int(_f(r.get("afn-fulfillable-quantity")))
-        inbound = int(_f(r.get("afn-inbound-working-quantity")) + _f(r.get("afn-inbound-shipped-quantity"))
-                      + _f(r.get("afn-inbound-receiving-quantity")))
-        reserved = int(_f(r.get("afn-reserved-quantity")))
+        key = r.get("fnsku") or r.get("sku")
+        if key in seen:
+            continue
+        seen.add(key)
+        a = agg.setdefault(asin, {"available": 0, "inbound": 0, "reserved": 0,
+                                  "sku": r.get("sku", ""), "product": r.get("product-name", "")})
+        a["available"] += int(_f(r.get("afn-fulfillable-quantity")))
+        a["inbound"] += int(_f(r.get("afn-inbound-working-quantity"))
+                            + _f(r.get("afn-inbound-shipped-quantity"))
+                            + _f(r.get("afn-inbound-receiving-quantity")))
+        a["reserved"] += int(_f(r.get("afn-reserved-quantity")))
+    out = {}
+    for asin, a in agg.items():
+        avail, inbound, reserved = a["available"], a["inbound"], a["reserved"]
         sold30 = int(units_by_asin.get(asin, 0))
         ads = (sold30 / 30.0) if sold30 else 0.0
         doc = ((avail + inbound) / ads) if ads else (0.0 if (avail + inbound) == 0 else 999.0)
@@ -224,7 +237,7 @@ def _inventory(fba_rows, units_by_asin, restock_days=30):
             status = "OVERSTOCK"
         else:
             status = "Healthy"
-        out[asin] = {"sku": r.get("sku", ""), "product": r.get("product-name", ""),
+        out[asin] = {"sku": sku_by_asin.get(asin) or a["sku"], "product": a["product"],
                      "available": avail, "inbound": inbound, "reserved": reserved,
                      "units_sold_30d": sold30, "avg_daily": round(ads, 2),
                      "days_of_cover": round(doc, 1), "aged_90": "",
@@ -275,7 +288,7 @@ def assemble_report(team_id, slug, profile_name, year, month, brand="", progress
 
     # --- SP-API (sales/traffic + inventory) via the matched account ---------
     acct = _match_spapi_account(profile_name, brand)
-    cur_asins, prev_asins, daily, fba_rows = {}, {}, [], []
+    cur_asins, prev_asins, daily, fba_rows, sku_by_asin = {}, {}, [], [], {}
     meta_store, marketplace, currency = profile_name, "", ""
     if acct:
         note(f"Matched SP-API account: {acct.get('name')}")
@@ -295,16 +308,31 @@ def assemble_report(team_id, slug, profile_name, year, month, brand="", progress
                 prev_asins = _parse_sales_by_asin(client.fetch_sales_traffic_range(p_start, p_end))
             except Exception:  # noqa: BLE001 — comparison is best-effort
                 prev_asins = {}
-            note("Loading FBA inventory (SP-API)…")
+            note("Loading listings + FBA inventory (SP-API)…")
             try:
-                fba_rows = client.fetch_fba_inventory_summaries()
+                listings = client.fetch_tsv_report(spapi_client.RT_OPEN_LISTINGS)
+            except Exception:  # noqa: BLE001 — fall back to an unfiltered inventory call
+                listings = []
+            skus = []
+            for row in listings:
+                sku = (row.get("seller-sku") or "").strip()
+                asin = (row.get("asin1") or "").strip().upper()
+                if not sku:
+                    continue
+                skus.append(sku)
+                # Display SKU: prefer the FBA listing over an "-FBM"/"_FBM" duplicate.
+                is_fbm = sku.upper().endswith(("-FBM", "_FBM"))
+                if asin and (asin not in sku_by_asin or not is_fbm):
+                    sku_by_asin[asin] = sku
+            try:
+                fba_rows = client.fetch_fba_inventory_summaries(skus=skus)
             except Exception:  # noqa: BLE001
                 fba_rows = []
     else:
         note("No matching SP-API account — ads only; connect the seller account for sales/inventory.")
 
     units_by_asin = {a: r["units"] for a, r in cur_asins.items()}
-    inventory = _inventory(fba_rows, units_by_asin)
+    inventory = _inventory(fba_rows, units_by_asin, sku_by_asin=sku_by_asin)
 
     # --- merge per-ASIN (sales + ads + inventory) ---------------------------
     all_asins = set(cur_asins) | set(ad_products) | set(inventory)
@@ -315,8 +343,11 @@ def assemble_report(team_id, slug, profile_name, year, month, brand="", progress
         inv = inventory.get(a, {})
         prev = prev_asins.get(a, {})
         title = s.get("title") or ad.get("title") or inv.get("product") or a
+        # Only products with activity this or last month (drops dormant variants).
+        if not (s.get("sales") or s.get("units") or ad.get("spend") or prev.get("sales")):
+            continue
         asins.append({
-            "asin": a, "sku": inv.get("sku", ""), "title": title,
+            "asin": a, "sku": inv.get("sku") or sku_by_asin.get(a, ""), "title": title,
             "sessions": s.get("sessions", 0), "page_views": s.get("page_views", 0),
             "units": s.get("units", 0), "orders": s.get("orders", 0),
             "sales": s.get("sales", 0.0), "conversion": s.get("conversion", 0.0),

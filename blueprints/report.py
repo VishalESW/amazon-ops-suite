@@ -104,6 +104,94 @@ def sellerise_tools():
          "input_schema": t.get("inputSchema")} for t in tools]})
 
 
+_PROBE_HINTS = ("account", "sns", "subscribe", "payout", "settlement", "fee", "profit",
+                "metric", "product", "reimburse", "order", "ppc", "sales")
+
+
+def _probe_args(schema, account_id, start, end):
+    """Best-effort arguments from a tool's JSON schema for a read-only sample call.
+    Returns None when a required argument can't be filled sensibly."""
+    props = (schema or {}).get("properties") or {}
+    required = set((schema or {}).get("required") or [])
+    args = {}
+    for name, spec in props.items():
+        n = name.lower()
+        enum = (spec or {}).get("enum")
+        if "account" in n or n in ("seller_id", "store_id", "marketplace_account"):
+            val = account_id
+        elif any(k in n for k in ("start", "from", "since", "begin")):
+            val = start.isoformat()
+        elif any(k in n for k in ("end", "to", "until")) and "total" not in n:
+            val = end.isoformat()
+        elif "month" in n:
+            val = start.strftime("%Y-%m")
+        elif enum:
+            val = enum[0]
+        else:
+            val = None
+        if val is not None:
+            args[name] = val
+        elif name in required:
+            return None
+    return args
+
+
+@bp.route("/sellerise/probe", methods=["POST"])
+def sellerise_probe():
+    """One-off discovery job: list Sellerise tools and sample-call the relevant
+    read-only ones for the chosen month; result is saved as a JSON file to attach
+    to the developer so the S&S / payout / fee sheets can be mapped exactly."""
+    import calendar as _cal
+    import json as _json
+    from utils import sellerise_client as sr
+
+    m = _MONTH_RE.match(((request.get_json(silent=True) or {}).get("month") or "").strip())
+    if not m:
+        return jsonify({"success": False, "error": "Pick a month first."}), 400
+    y, mo = int(m.group(1)), int(m.group(2))
+    start, end = date(y, mo, 1), date(y, mo, _cal.monthrange(y, mo)[1])
+
+    def work(progress):
+        c = sr.SelleriseClient()
+        progress("Listing Sellerise tools…")
+        tools = c.list_tools()
+        out = {"month": f"{y}-{mo:02d}", "tools": [
+            {"name": t.get("name"), "description": t.get("description"),
+             "input_schema": t.get("inputSchema")} for t in tools], "calls": {}}
+        account_id = None
+        for t in tools:                       # find an account id to scope other calls
+            if "account" in (t.get("name") or "").lower() and \
+                    not ((t.get("inputSchema") or {}).get("required")):
+                try:
+                    text, parsed = c.call_tool(t["name"], {})
+                    out["calls"][t["name"]] = {"args": {}, "result": text[:6000]}
+                    ids = re.findall(r'"(?:account_?id|id)"\s*:\s*"?([\w-]+)', text)
+                    account_id = account_id or (ids[0] if ids else None)
+                except sr.SelleriseError as e:
+                    out["calls"][t["name"]] = {"args": {}, "error": str(e)[:500]}
+        for t in tools:
+            name = t.get("name") or ""
+            if name in out["calls"] or not any(h in name.lower() for h in _PROBE_HINTS):
+                continue
+            args = _probe_args(t.get("inputSchema"), account_id, start, end)
+            if args is None:
+                out["calls"][name] = {"skipped": "required argument not inferable"}
+                continue
+            progress(f"Sampling {name}…")
+            try:
+                text, _ = c.call_tool(name, args)
+                out["calls"][name] = {"args": args, "result": text[:6000]}
+            except sr.SelleriseError as e:
+                out["calls"][name] = {"args": args, "error": str(e)[:500]}
+        filename = f"Sellerise Probe {y}-{mo:02d}.json"
+        os.makedirs(cfg.OUTPUT_FOLDER, exist_ok=True)
+        with open(os.path.join(cfg.OUTPUT_FOLDER, filename), "w", encoding="utf-8") as f:
+            _json.dump(out, f, indent=2, default=str)
+        return {"filename": filename, "tools": len(tools), "calls": len(out["calls"])}
+
+    return jsonify({"success": True, "job_id": jobs.start(work)})
+
+
 @bp.route("/generate", methods=["POST"])
 def generate():
     body = request.get_json(silent=True) or {}

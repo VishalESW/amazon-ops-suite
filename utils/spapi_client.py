@@ -153,11 +153,22 @@ class SpApiClient:
             raise SpApiError(f"marketplaceParticipations failed: {resp.status_code} {resp.text}")
         return resp.json().get("payload", []) or []
 
-    def fetch_fba_inventory_summaries(self):
+    def fetch_fba_inventory_summaries(self, skus=None):
         """GET /fba/inventory/v1/summaries — synchronous FBA inventory with quantity
         breakdown. Returns rows keyed like GET_FBA_MYI_ALL_INVENTORY_DATA so the
         workbook builder can consume them unchanged. Far more reliable than the report.
+
+        Pass `skus` (the seller's SKU list) to query by SKU in batches: without a SKU
+        filter the API silently omits some ASINs.
         """
+        rows = []
+        skus = [s for s in dict.fromkeys(skus or []) if s]
+        batches = [skus[i:i + 50] for i in range(0, len(skus), 50)] or [None]
+        for batch in batches:
+            rows.extend(self._inventory_summary_pages(batch))
+        return rows
+
+    def _inventory_summary_pages(self, batch):
         rows = []
         token = None
         while True:
@@ -167,6 +178,8 @@ class SpApiClient:
                 "granularityId": self.marketplace_id,
                 "marketplaceIds": self.marketplace_id,
             }
+            if batch:
+                params["sellerSkus"] = ",".join(batch)
             if token:
                 params["nextToken"] = token
             resp = requests.get(self.endpoint + "/fba/inventory/v1/summaries",

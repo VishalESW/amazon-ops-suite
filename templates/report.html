@@ -38,6 +38,7 @@
   </div>
   <div class="flex gap-2">
     <a id="srConnect" href="/report/sellerise/connect" class="hidden rounded-md border border-input bg-background px-3 py-1.5 text-sm font-semibold hover:bg-accent">Connect Sellerise</a>
+    <button id="srProbe" onclick="srProbe()" class="hidden rounded-md border border-input bg-background px-3 py-1.5 text-sm font-semibold hover:bg-accent">Probe Sellerise data</button>
     <button id="srDisconnect" onclick="srDisconnect()" class="hidden rounded-md border border-input bg-background px-3 py-1.5 text-sm hover:bg-accent">Disconnect</button>
   </div>
 </div>
@@ -82,8 +83,23 @@ async function srStatus(){
     document.getElementById('srState').className='ml-2 text-xs '+(r.connected?'text-success':'text-muted-foreground');
     document.getElementById('srConnect').classList.toggle('hidden',!!r.connected);
     document.getElementById('srDisconnect').classList.toggle('hidden',!r.connected);
+    document.getElementById('srProbe').classList.toggle('hidden',!r.connected);
   }catch(e){ document.getElementById('srState').textContent='Status unavailable'; } }
 async function srDisconnect(){ await fetch('/report/sellerise/disconnect',{method:'POST'}); srStatus(); }
+async function srProbe(){
+  const btn=document.getElementById('srProbe'); btn.disabled=true; btn.textContent='Probing…';
+  const done=(m,ok)=>{ btn.disabled=false; btn.textContent='Probe Sellerise data'; if(m) toast(m, ok?'success':'error'); };
+  let res; try{ res=await fetch('/report/sellerise/probe',{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({month:document.getElementById('month').value})}).then(r=>r.json()); }catch(e){ return done('Network error'); }
+  if(!res.success) return done(res.error||'Probe failed');
+  const tick=async()=>{ try{ const s=await fetch(`/report/generate/${res.job_id}`).then(r=>r.json());
+      if(s.state==='error') return done(s.message||'Probe failed');
+      if(s.state==='done'){ const d=await fetch(`/report/generate/${res.job_id}/data`).then(r=>r.json());
+        window.location=`/download/${encodeURIComponent(d.filename)}`; return done(`Probe saved: ${d.filename}`, true); }
+      btn.textContent=s.message||'Probing…'; setTimeout(tick,2000);
+    }catch(e){ setTimeout(tick,3000); } };
+  tick();
+}
 srStatus();
 
 function fail(m){ showProg(false); document.getElementById('genBtn').disabled=false; toast(m,'error'); }
