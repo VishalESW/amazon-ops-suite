@@ -95,7 +95,7 @@ async function srProbe(){
   const tick=async()=>{ try{ const s=await fetch(`/report/generate/${res.job_id}`).then(r=>r.json());
       if(s.state==='error') return done(s.message||'Probe failed');
       if(s.state==='done'){ const d=await fetch(`/report/generate/${res.job_id}/data`).then(r=>r.json());
-        window.location=`/download/${encodeURIComponent(d.filename)}`; return done(`Probe saved: ${d.filename}`, true); }
+        window.location=`/download/${encodeURIComponent(d.filename)}?v=${Date.now()}`; return done(`Probe saved: ${d.filename}`, true); }
       btn.textContent=s.message||'Probing…'; setTimeout(tick,2000);
     }catch(e){ setTimeout(tick,3000); } };
   tick();
@@ -120,9 +120,9 @@ async function poll(id){
       const d=await fetch(`/report/generate/${id}/data`).then(r=>r.json());
       showProg(false); document.getElementById('genBtn').disabled=false;
       const st=d.stats||{}, cur=(d.meta&&d.meta.currency)||'';
-      document.getElementById('resName').textContent=d.filename;
+      document.getElementById('resName').textContent=`${d.filename} · generated ${(d.meta&&d.meta.generated)||''}`;
       document.getElementById('resStats').textContent=`Sales ${cur} ${Math.round(st.sales||0).toLocaleString()} · ${st.units||0} units · Ad spend ${cur} ${Math.round(st.ad_spend||0).toLocaleString()} · ACoS ${((st.acos||0)*100).toFixed(1)}% · ${st.products||0} products`;
-      document.getElementById('resLink').href=`/download/${encodeURIComponent(d.filename)}`;
+      document.getElementById('resLink').href=`/download/${encodeURIComponent(d.filename)}?v=${Date.now()}`;
       document.getElementById('resWarn').innerHTML=(d.warnings||[]).map(w=>`<li>${esc(w)}</li>`).join('');
       document.getElementById('resultCard').classList.remove('hidden');
       return; }
