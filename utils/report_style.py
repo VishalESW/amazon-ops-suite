@@ -89,9 +89,14 @@ def _bar(ws, data_col, hdr_row, first, last, cat_col, title, color, anchor,
     ch.set_categories(Reference(src, min_col=cat_col, min_row=first, max_row=last))
     ch.series[0].graphicalProperties.solidFill = color
     ch.series[0].graphicalProperties.line.prstDash = "solid"
-    if horizontal:
-        ch.x_axis.scaling.orientation = "maxMin"     # first product at the top
+    ch.series[0].invertIfNegative = False   # losses stay coloured, not hollow
     _axes(ch)
+    ch.x_axis.tickLblSkip = 1               # label every product
+    ch.x_axis.tickLblPos = "low"            # names at the left edge, clear of negative bars
+    if horizontal:
+        ch.x_axis.scaling.orientation = "maxMin"     # first product at the top...
+        ch.y_axis.crosses = "max"                    # ...value axis stays at the bottom
+        ch.height = max(7.5, 0.55 * (last - first + 1) + 2)   # room for every label
     ws.add_chart(ch, anchor)
 
 
@@ -203,7 +208,11 @@ def apply_reference_style(wb, L, M):
     _databar(ws, "M12:M16")
     _on_track(ws, "J20:M27", "$L20", bold_good=False)
     pp = wb["Product Performance"]
-    _bar(ws, 3, 5, 6, 5 + n, 1, f"Sales by Product{s}", "FF9900", "B35", cats_ws=pp)
+    # The Summary chart sits above Key Highlights (row 52): show at most the top 10
+    # products (the list is sorted by sales) so it never grows into them.
+    top = min(n, 10)
+    _bar(ws, 3, 5, 6, 5 + top, 1, (f"Top {top} Products by Sales{s}" if n > 10
+                                   else f"Sales by Product{s}"), "FF9900", "B35", cats_ws=pp)
     _line(ws, 3, 4, 5, 4 + L["d_len"], 1, f"Daily Sales – {month}{s}", "232F3E", "H35",
           date_axis=True, src_ws=wb["Daily Trend"])
 
