@@ -57,6 +57,23 @@ _SYM = {"INR": "₹", "USD": "$", "GBP": "£", "EUR": "€", "CAD": "$",
 _REFERRAL = {"INR": 0.12}            # template default for Amazon.in; else 15%
 
 
+NO_SKU = "No FBA SKU"
+
+
+def stock_status(p, days, threshold=30):
+    """Same rule as the Inventory tab's Status formula (so highlights/plan agree)."""
+    if not p.get("sku"):
+        return NO_SKU
+    avail, inbound = p.get("available", 0) or 0, p.get("inbound", 0) or 0
+    daily = (p.get("units", 0) or 0) / days
+    cover = ((avail + inbound) / daily) if daily else (0 if avail + inbound == 0 else 999)
+    if avail == 0:
+        return "OUT OF STOCK"
+    if cover < threshold:
+        return "RESTOCK NOW"
+    return "OVERSTOCK" if cover > 120 else "Healthy"
+
+
 def _money(sym):
     return f'"{sym}"#,##0;-"{sym}"#,##0;-'
 
@@ -288,8 +305,11 @@ def _inventory(ws, P, M):
         # No sales velocity: show 999 (effectively unlimited cover) when stock exists.
         _put(ws, r, 8, f"=IF(G{r}=0,IF(C{r}+D{r}=0,0,999),(C{r}+D{r})/G{r})", DEC)
         _put(ws, r, 9, p.get("aged_90", ""), INT, F_IN)
-        _put(ws, r, 10, f'=IF(C{r}=0,"OUT OF STOCK",IF(H{r}<$M$4,"RESTOCK NOW",'
-                        f'IF(H{r}>120,"OVERSTOCK","Healthy")))')
+        if p.get("sku"):
+            _put(ws, r, 10, f'=IF(C{r}=0,"OUT OF STOCK",IF(H{r}<$M$4,"RESTOCK NOW",'
+                            f'IF(H{r}>120,"OVERSTOCK","Healthy")))')
+        else:
+            _put(ws, r, 10, NO_SKU)
     _widths(ws, {"A": 18, "B": 34, "C": 10, "D": 9, "E": 9, "F": 12, "G": 11, "H": 11,
                  "I": 11, "J": 14, "K": 3, "L": 22, "M": 8})
     ws.freeze_panes = "C5"
@@ -450,7 +470,7 @@ def _product_pl(ws, P, money, M, ad_p0, SR=None):
     return t
 
 
-def _payout(ws, money, M, pl_tot, SR=None):
+def _payout(ws, money, M, pl_tot, SR=None, ad_tot=None):
     acc = (SR or {}).get("account") or {}
     _title(ws, "Account-level Profit & Settlement", 5)
     _sub(ws, "Product lines link from Product P&L. "
@@ -474,7 +494,10 @@ def _payout(ws, money, M, pl_tot, SR=None):
         ("FBA + Closing Fees", f"={PL}!I{pl_tot}", True, "From Product P&L"),
         ("FBA Storage Fees", -round(acc.get("storage", 0), 2), False,
          "Monthly + aged inventory surcharge"),
-        ("Advertising Spend", f"={PL}!J{pl_tot}", True, "From Product P&L"),
+        ("Advertising Spend", f"=-Advertising!E{ad_tot[0]}" if ad_tot else f"={PL}!J{pl_tot}",
+         True, (f'="All campaigns – incl. "&TEXT(Advertising!E{ad_tot[0]}-Advertising!E{ad_tot[1]},'
+                f'"{M["sym"].strip()}#,##0")&" not tied to a listed product"') if ad_tot
+         else "From Product P&L"),
         ("Reimbursements", round(acc.get("reimbursements", 0), 2), False,
          "Lost / damaged inventory"),
         (tax_label, 0, False, tax_note),
@@ -797,8 +820,9 @@ def _highlights(data, M):
     hi = [p["title"] for p in P if p.get("ad_sales") and p["ad_spend"] / p["ad_sales"] > 0.35]
     if hi:
         out.append(f"High ACoS (>35%) on {', '.join(hi[:3])} — review bids.")
-    if pv.get("sessions") and pv.get("orders") and t.get("sessions"):
-        c0, c1 = pv["orders"] / pv["sessions"], t["orders"] / t["sessions"]
+    sess, ords = sum(p["sessions"] for p in P), sum(p["orders"] for p in P)
+    if pv.get("sessions") and pv.get("orders") and sess:
+        c0, c1 = pv["orders"] / pv["sessions"], ords / sess
         out.append(f"Conversion {c1:.1%} ({'up' if c1 >= c0 else 'down'} "
                    f"{abs(c1 - c0) * 100:.1f} pts vs {M['prev_label']}).")
     if not M.get("has_spapi"):
@@ -806,8 +830,9 @@ def _highlights(data, M):
                    "inventory are empty. Connect the seller account in Inventory to fill them.")
     SR = data.get("sellerise")
     if SR and SR.get("sns"):
-        act = sum(s["active"] for s in SR["sns"].values())
-        rev = sum(s["revenue"] for s in SR["sns"].values())
+        listed = [SR["sns"][p["asin"]] for p in P if p["asin"] in SR["sns"]]
+        act = sum(int(x["active"]) for x in listed)
+        rev = sum(x["revenue"] for x in listed)
         out.append(f"Subscribe & Save: {act:,.0f} active subscribers, {sym}{rev:,.0f} S&S revenue "
                    "(Sellerise).")
     if SR and (SR.get("account") or {}).get("not_all_cog"):
@@ -952,6 +977,8 @@ def build_monthly_report(data, output_path):
     M["next_label"] = f"{calendar.month_name[nm]} {ny}"
     money = _money(M["sym"])
     P = _placeholder_products(data["asins"])
+    for p in P:     # highlights / plan use the exact rule the Inventory tab shows
+        p["stock_status"] = stock_status(p, M["days"])
 
     wb = Workbook()
     wb.remove(wb.active)
@@ -967,7 +994,7 @@ def build_monthly_report(data, output_path):
     sns_t, sns_rt = _subscribe_save(ws["Subscribe & Save"], P, money, M, sa_t,
                             data.get("prev", {}).get("sales", 0), SR)
     pl_t = _product_pl(ws["Product P&L"], P, money, M, ad_p0, SR)
-    _payout(ws["Profit & Payout"], money, M, pl_t, SR)
+    _payout(ws["Profit & Payout"], money, M, pl_t, SR, (ad_a_tot, ad_b_tot))
     pp_t = _product_performance(ws["Product Performance"], P, money, M, ad_p0, sns_t)
     _summary(wb, ws["Summary"], data, money, M, P, d_len,
              (sa_t, ad_a_tot, sns_t, pl_t, pp_t, sns_rt))
