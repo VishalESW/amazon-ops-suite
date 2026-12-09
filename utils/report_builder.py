@@ -1,17 +1,10 @@
-"""Build the 11-sheet Amazon Monthly Performance Report workbook (v1).
+"""Build the 11-sheet Amazon Monthly Report workbook.
 
-Mirrors the reference template ("Amazon Monthly Report Sample"):
-  - Raw-data tabs (Sales by ASIN, Daily Trend, Advertising, Inventory, Subscribe &
-    Save inputs, P&L inputs, Payout inputs) hold VALUES — blue text = typed/pulled.
-  - Summary, Product Performance, Product P&L and Profit & Payout are LIVE FORMULAS
-    linking to the raw tabs — green text = linked — so editing any raw cell
-    recalculates the whole report.
-  - Every product-keyed tab lists products in the SAME order, so rows line up
-    (the template's own rule: "keep the same product order on every tab").
-
-v1 has no Sellerise: Subscribe & Save, settlement lines, returns, FBA fees and COGS
-are left as editable input cells (blue / yellow) with a note to fill or connect
-Sellerise (v2). Input: the dict from utils.report_data.assemble_report.
+Raw tabs (Sales by ASIN, Daily Trend, Advertising, Inventory, S&S and P&L inputs)
+hold values: blue figures were pulled from Amazon/Sellerise or typed in. Summary,
+Product Performance, Product P&L and Profit & Payout are live formulas over the raw
+tabs, so editing a raw cell recalculates the report. Every product-keyed tab lists
+products in the same order. Input: the dict from utils.report_data.assemble_report.
 """
 
 import calendar
@@ -20,32 +13,40 @@ from datetime import date
 from openpyxl import Workbook
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 
-from utils.report_style import apply_reference_style
+from utils.report_style import apply_house_style
 
 # ----------------------------------------------------------------- styling ---
-NAVY, WHITE, GREY = "232F3E", "FFFFFF", "666666"
-CARD_BG, ROW_BG, TOT_BG, YELLOW = "F7F9FC", "FAFAFA", "F2F2F2", "FFFF00"
-GROUP = {"sales": NAVY, "ads": "C55A11", "sns": "2E75B6", "stock": "7030A0",
-         "profit": "548235", "next": "FF9900"}
-FN = "Arial"
+# Restrained finance-report look: serif titles, plain sans figures, no colour fills,
+# a ruled line under headers, hairlines between rows and a double rule under totals.
+INK, MUTED, RULE_C = "1F2933", "6B7280", "E5E7EB"
+INPUT_BLUE, PALE = "1F4E9A", "FBF3DB"
+NAVY = INK                       # kept for older call sites
+ROW_BG = CARD_BG = TOT_BG = None
+YELLOW = PALE                    # assumption cells
+FN, SERIF = "Arial", "Georgia"
 
-F_TITLE = Font(name=FN, size=15, bold=True, color=WHITE)
-F_SUB = Font(name=FN, size=9, color=GREY)
-F_H = Font(name=FN, size=10, bold=True, color=WHITE)
-F_SEC = Font(name=FN, size=12, bold=True, color=NAVY)
-F_IN = Font(name=FN, size=10, color="0000FF")     # typed / pulled raw data
-F_LINK = Font(name=FN, size=10, color="008000")   # linked from another tab
-F_CALC = Font(name=FN, size=10)                   # formula
-F_TOT = Font(name=FN, size=10, bold=True)
-F_NOTE = Font(name=FN, size=9, italic=True, color=GREY)
+F_TITLE = Font(name=SERIF, size=17, color=INK)
+F_SUB = Font(name=FN, size=9, color=MUTED)
+F_H = Font(name=FN, size=9, bold=True, color=INK)
+F_GROUP = Font(name=FN, size=8, bold=True, color=MUTED)
+F_SEC = Font(name=SERIF, size=12, color=INK)
+F_IN = Font(name=FN, size=10, color=INPUT_BLUE)   # pulled / typed raw data
+F_LINK = Font(name=FN, size=10, color=INK)        # linked from another tab
+F_CALC = Font(name=FN, size=10, color=INK)        # formula
+F_PREV = Font(name=FN, size=10, color=MUTED)      # prior-month comparison
+F_TOT = Font(name=FN, size=10, bold=True, color=INK)
+F_NOTE = Font(name=FN, size=8, italic=True, color=MUTED)
 
-_thin = Side(style="thin", color="D9D9D9")
-BORDER = Border(left=_thin, right=_thin, top=_thin, bottom=_thin)
+_hair = Side(style="thin", color=RULE_C)
+_ink = Side(style="thin", color=INK)
+BORDER = Border(bottom=_hair)
+HEAD_BORDER = Border(bottom=Side(style="medium", color=INK))
+TOTAL_BORDER = Border(top=_ink, bottom=Side(style="double", color=INK))
 
-PCT = '0.0%;-0.0%;-'
+PCT = '0.0%;-0.0%;"–"'
 CHG = '+0.0%;-0.0%;0.0%'
-INT = '#,##0;-#,##0;-'
-DEC = '#,##0.0;-#,##0.0;-'
+INT = '#,##0;-#,##0;"–"'
+DEC = '#,##0.0;-#,##0.0;"–"'
 PTS = '+0.0" pts";-0.0" pts";0.0" pts"'
 
 SHEETS = ["Summary", "Product Performance", "Product P&L", "Subscribe & Save",
@@ -60,6 +61,9 @@ _REFERRAL = {"INR": 0.12}            # template default for Amazon.in; else 15%
 NO_SKU = "No FBA SKU"
 
 
+OUT, LOW, OVER, OK = "Out of stock", "Restock now", "Overstock", "Healthy"
+
+
 def stock_status(p, days, threshold=30):
     """Same rule as the Inventory tab's Status formula (so highlights/plan agree)."""
     if not p.get("sku"):
@@ -68,14 +72,72 @@ def stock_status(p, days, threshold=30):
     daily = (p.get("units", 0) or 0) / days
     cover = ((avail + inbound) / daily) if daily else (0 if avail + inbound == 0 else 999)
     if avail == 0:
-        return "OUT OF STOCK"
+        return OUT
     if cover < threshold:
-        return "RESTOCK NOW"
-    return "OVERSTOCK" if cover > 120 else "Healthy"
+        return LOW
+    return OVER if cover > 120 else OK
+
+
+def _brand_prefix(titles):
+    """Leading words most titles share (the brand, e.g. 'Oh Norman!'), as lowercase
+    word tuples; stripped from the short names."""
+    import re
+    from collections import Counter
+    words = [re.sub(r"[^\w\s]", "", t.lower()).split() for t in titles]
+    for k in (3, 2, 1):
+        c = Counter(tuple(w[:k]) for w in words if len(w) > k)
+        if c:
+            key, cnt = c.most_common(1)[0]
+            if cnt >= max(2, 0.6 * len(titles)) and len(" ".join(key)) > 2:
+                return key
+    return ()
+
+
+def short_names(P, client=""):
+    """Readable product names for the report: brand dropped, cut at the first comma or
+    dash, about 40 characters. Clashes get the next part of the title (or the ASIN)."""
+    import re
+    brand = _brand_prefix([p["title"] for p in P])
+    if not brand and client:     # one product: fall back to the account name
+        words = re.sub(r"[^\w\s]", "", client.lower()).split()
+        words = [w for w in words if w not in {"pvt", "ltd", "llc", "inc", "co", "limited"}]
+        if words and re.sub(r"[^\w\s]", "", P[0]["title"].lower()).split()[:len(words)] == words:
+            brand = tuple(words)
+    pat = re.compile(r"^\W*" + r"\W+".join(map(re.escape, brand)) + r"\b\W*", re.I) if brand else None
+
+    def parts(title):
+        rest = pat.sub("", title) if pat else title
+        segs = [x.strip() for x in re.split(r",|\s[-–|]\s|\(", rest) if x.strip()]
+        return segs or [title]
+
+    def clip(text, n=40):
+        if len(text) <= n:
+            return text
+        return text[:n].rsplit(" ", 1)[0].rstrip(" -,&") + "…"
+
+    names = {}
+    for p in P:
+        segs = parts(p["title"])
+        nm = clip(segs[0])
+        names[p["asin"]] = (nm[:1].upper() + nm[1:], segs)
+    counts = {}
+    for nm, _ in names.values():
+        counts[nm] = counts.get(nm, 0) + 1
+    out, seen = {}, set()
+    for p in P:
+        nm, segs = names[p["asin"]]
+        if counts[nm] > 1:
+            nm = clip(f"{segs[0]}, {segs[1]}", 52) if len(segs) > 1 else nm
+            nm = nm[:1].upper() + nm[1:]
+            if nm in seen:
+                nm = f"{nm} ({p['asin']})"
+        seen.add(nm)
+        out[p["asin"]] = nm
+    return out
 
 
 def _money(sym):
-    return f'"{sym}"#,##0;-"{sym}"#,##0;-'
+    return f'"{sym}"#,##0;("{sym}"#,##0);"–"'
 
 
 def _q(name):
@@ -84,31 +146,43 @@ def _q(name):
 
 # ----------------------------------------------------------------- helpers ---
 
+_KEEP_CASE = {"Subscribe", "Save", "Buy", "Box", "Amazon", "Sellerise"}
+
+
+def _sentence(h):
+    """'Ordered Sales ($)' -> 'Ordered sales': sentence case, no currency suffix (the
+    number format already shows it). Acronyms (ACoS, ASIN, S&S...) are left alone."""
+    import re
+    h = re.sub(r" \((?:[^\w\s]{1,3}|[A-Z]{3})\)$", "", h)
+    words = h.split(" ")
+    out = [words[0]] + [w.lower() if (w[:1].isupper() and w[1:].islower() and w not in _KEEP_CASE)
+                        else w for w in words[1:]]
+    return " ".join(out)
+
+
 def _title(ws, text, last_col):
-    ws.cell(row=1, column=1, value=text).font = F_TITLE
-    for c in range(1, last_col + 1):
-        ws.cell(row=1, column=c).fill = PatternFill("solid", fgColor=NAVY)
-    ws.merge_cells(start_row=1, start_column=1, end_row=1, end_column=last_col)
-    ws.row_dimensions[1].height = 24
-    ws.cell(row=1, column=1).alignment = Alignment(vertical="center")
+    c = ws.cell(row=1, column=1, value=text)
+    c.font, c.alignment = F_TITLE, Alignment(vertical="bottom")
+    ws.row_dimensions[1].height = 30
 
 
 def _sub(ws, text, row=2):
     ws.cell(row=row, column=1, value=text).font = F_SUB
 
 
-def _hdr(ws, row, headers, start=1, fill=NAVY):
+def _hdr(ws, row, headers, start=1, fill=None, left=2):
     for i, h in enumerate(headers):
-        c = ws.cell(row=row, column=start + i, value=h)
-        c.font, c.border = F_H, BORDER
-        c.fill = PatternFill("solid", fgColor=fill)
-        c.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+        c = ws.cell(row=row, column=start + i, value=_sentence(h) if h else h)
+        c.font, c.border = F_H, HEAD_BORDER
+        c.alignment = Alignment(horizontal="left" if i < left else "right",
+                                vertical="bottom", wrap_text=True)
     ws.row_dimensions[row].height = 30
 
 
 def _put(ws, r, c, v, fmt=None, font=F_CALC, fill=None):
     cell = ws.cell(row=r, column=c, value=v)
-    cell.font, cell.border = font, BORDER
+    cell.font = font
+    cell.border = TOTAL_BORDER if font is F_TOT else BORDER
     if fmt:
         cell.number_format = fmt
     if fill:
@@ -116,13 +190,11 @@ def _put(ws, r, c, v, fmt=None, font=F_CALC, fill=None):
     return cell
 
 
-def _total_row(ws, r, last_col, label="TOTAL"):
+def _total_row(ws, r, last_col, label="Total"):
     for c in range(1, last_col + 1):
         cell = ws.cell(row=r, column=c)
-        cell.fill = PatternFill("solid", fgColor=TOT_BG)
-        cell.border = BORDER
-        cell.font = F_TOT
-    ws.cell(row=r, column=1, value=label).font = F_TOT
+        cell.border, cell.font = TOTAL_BORDER, F_TOT
+    ws.cell(row=r, column=1, value=label[:1] + label[1:].lower()).font = F_TOT
 
 
 def _widths(ws, widths):
@@ -133,7 +205,7 @@ def _widths(ws, widths):
 def _placeholder_products(asins):
     if asins:
         return asins
-    return [{"asin": "—", "sku": "", "title": "No product data for this period",
+    return [{"asin": "", "sku": "", "title": "No product data for this period",
              "sessions": 0, "page_views": 0, "units": 0, "orders": 0, "sales": 0.0,
              "conversion": 0.0, "buy_box": 0.0, "asp": 0.0, "last_sales": 0.0,
              "impressions": 0, "clicks": 0, "ad_spend": 0.0, "ad_sales": 0.0,
@@ -144,13 +216,13 @@ def _placeholder_products(asins):
 # ============================================================== raw tabs ====
 
 def _sales_by_asin(ws, P, money, M):
-    _title(ws, "Sales & Traffic by ASIN (raw data)", 13)
-    _sub(ws, "Source: SP-API Business Report — Detail Page Sales and Traffic by Child "
-             f"Item ({M['month_label']}). Pulled automatically; blue cells can be overwritten.")
+    _title(ws, "Sales and traffic by ASIN", 13)
+    _sub(ws, "Source: SP-API Business Reports, Detail Page Sales and Traffic by Child Item, "
+             f"{M['month_label']}.")
     _hdr(ws, 4, ["ASIN", "SKU", "Product", "Sessions", "Page Views", "Units Ordered",
                  f"Ordered Sales ({M['sym'].strip()})", "Orders", "Conversion %",
                  "Buy Box %", f"Avg Selling Price ({M['sym'].strip()})",
-                 f"Last Month Sales ({M['sym'].strip()})", "Sales Change vs Last Month"])
+                 f"Last Month Sales ({M['sym'].strip()})", "Change vs Last Month"], left=3)
     for i, p in enumerate(P):
         r = 5 + i
         _put(ws, r, 1, p["asin"], font=F_IN)
@@ -182,12 +254,12 @@ def _sales_by_asin(ws, P, money, M):
 
 
 def _daily(ws, D, money, M):
-    _title(ws, "Daily Sales Trend", 8)
-    _sub(ws, "Source: SP-API Business Report — Sales and Traffic by Date. "
-             "Totals match the Sales by ASIN tab.")
+    _title(ws, "Daily sales", 8)
+    _sub(ws, "Source: SP-API Business Reports, Sales and Traffic by Date. Totals agree with "
+             "Sales by ASIN.")
     _hdr(ws, 4, ["Date", "Day", f"Ordered Sales ({M['sym'].strip()})", "Units", "Orders",
                  "Sessions", "Conversion %"])
-    _hdr(ws, 4, ["What happened"], start=9)
+    _hdr(ws, 4, ["What happened"], start=9, left=1)
     rows = D or [{"date": "", "day": "", "sales": 0, "units": 0, "orders": 0, "sessions": 0}]
     for i, d in enumerate(rows):
         r = 5 + i
@@ -238,14 +310,13 @@ def _ad_total(ws, t, a, b, money):
 
 
 def _advertising(ws, P, C, S, money, M):
-    _title(ws, "Advertising Performance", 11)
-    _sub(ws, "Source: AdLabs (Amazon Ads — Sponsored Products / Brands / Display) for "
-             f"{M['month_label']}. Pulled automatically.")
+    _title(ws, "Advertising", 11)
+    _sub(ws, f"Source: AdLabs (Sponsored Products, Brands and Display), {M['month_label']}.")
     s = M["sym"].strip()
     cols = ["Impressions", "Clicks", f"Spend ({s})", f"Ad Sales ({s})", "Ad Orders",
             "CTR", f"CPC ({s})", "ACoS", "ROAS"]
     # A. By campaign
-    ws.cell(row=3, column=1, value="A. By Campaign").font = F_SEC
+    ws.cell(row=3, column=1, value="By campaign").font = F_SEC
     _hdr(ws, 4, ["Campaign", "Type"] + cols)
     camps = C or [{"name": "No campaign data", "type": "", "impressions": 0, "clicks": 0,
                    "spend": 0, "ad_sales": 0, "ad_orders": 0}]
@@ -261,19 +332,21 @@ def _advertising(ws, P, C, S, money, M):
     _ad_total(ws, a_tot, 5, a_tot - 1, money)
     # B. By product — SAME product order as every other tab
     rb = a_tot + 3
-    ws.cell(row=rb, column=1, value="B. By Product (Advertised Product report)").font = F_SEC
+    ws.cell(row=rb, column=1, value="By product").font = F_SEC
     _hdr(ws, rb + 1, ["Product", "ASIN"] + cols)
     p0 = rb + 2
     for i, p in enumerate(P):
-        _ad_row(ws, p0 + i, p["title"], p["asin"], p, money)
+        _ad_row(ws, p0 + i, p.get("name") or p["title"], p["asin"], p, money)
     b_tot = p0 + len(P)
     _ad_total(ws, b_tot, p0, b_tot - 1, money)
     chk = b_tot + 1
-    ws.cell(row=chk, column=1, value="Check: product spend should equal campaign spend →").font = F_NOTE
-    _put(ws, chk, 5, f'=IF(ROUND(E{b_tot}-E{a_tot},0)=0,"OK","Differs — unadvertised/other spend")')
+    ws.cell(row=chk, column=1, value="Product spend against campaign spend").font = F_NOTE
+    c = _put(ws, chk, 5, f'=IF(ROUND(E{b_tot}-E{a_tot},0)=0,"Matches","Campaigns include spend '
+                         f'not tied to a listed product")', font=F_NOTE)
+    c.border = Border()
     # C. Top search terms
     rc = chk + 2
-    ws.cell(row=rc, column=1, value="C. Top Search Terms").font = F_SEC
+    ws.cell(row=rc, column=1, value="Top search terms").font = F_SEC
     _hdr(ws, rc + 1, ["Search Term", "Campaign"] + cols)
     terms = S or [{"term": "No search-term data", "campaign": "", "impressions": 0,
                    "clicks": 0, "spend": 0, "ad_sales": 0, "ad_orders": 0}]
@@ -285,18 +358,18 @@ def _advertising(ws, P, C, S, money, M):
 
 
 def _inventory(ws, P, M):
-    _title(ws, "FBA Inventory Health", 10)
-    _sub(ws, f"Source: SP-API FBA Inventory (live snapshot, generated {M['generated']}). "
-             "Units sold = this month's units from Sales by ASIN.")
+    _title(ws, "FBA inventory", 10)
+    _sub(ws, f"Source: SP-API FBA inventory, snapshot taken {M['generated']}. Units sold are "
+             "this month's, from Sales by ASIN.")
     _hdr(ws, 4, ["SKU", "Product", "Available", "Inbound", "Reserved", "Units Sold (month)",
                  "Avg Daily Sales", "Days of Cover", "Aged 90+ Days", "Status"])
-    ws.cell(row=4, column=12, value="Restock threshold (days)").font = F_TOT
+    ws.cell(row=4, column=12, value="Restock below (days of cover)").font = F_SUB
     _put(ws, 4, 13, 30, font=F_IN, fill=YELLOW)
     days = M["days"]
     for i, p in enumerate(P):
         r = 5 + i
         _put(ws, r, 1, p.get("sku", ""), font=F_IN)
-        _put(ws, r, 2, p["title"], font=F_IN)
+        _put(ws, r, 2, p.get("name") or p["title"], font=F_IN)
         _put(ws, r, 3, p.get("available", 0), INT, F_IN)
         _put(ws, r, 4, p.get("inbound", 0), INT, F_IN)
         _put(ws, r, 5, p.get("reserved", 0), INT, F_IN)
@@ -306,8 +379,8 @@ def _inventory(ws, P, M):
         _put(ws, r, 8, f"=IF(G{r}=0,IF(C{r}+D{r}=0,0,999),(C{r}+D{r})/G{r})", DEC)
         _put(ws, r, 9, p.get("aged_90", ""), INT, F_IN)
         if p.get("sku"):
-            _put(ws, r, 10, f'=IF(C{r}=0,"OUT OF STOCK",IF(H{r}<$M$4,"RESTOCK NOW",'
-                            f'IF(H{r}>120,"OVERSTOCK","Healthy")))')
+            _put(ws, r, 10, f'=IF(C{r}=0,"{OUT}",IF(H{r}<$M$4,"{LOW}",'
+                            f'IF(H{r}>120,"{OVER}","{OK}")))')
         else:
             _put(ws, r, 10, NO_SKU)
     _widths(ws, {"A": 18, "B": 34, "C": 10, "D": 9, "E": 9, "F": 12, "G": 11, "H": 11,
@@ -318,19 +391,15 @@ def _inventory(ws, P, M):
 def _subscribe_save(ws, P, money, M, sales_tot_ref, prev_sales, SR=None, trend_sales=None):
     sns = (SR or {}).get("sns")
     trend = (SR or {}).get("sns_trend") or {}
-    _title(ws, "Subscribe & Save (S&S) Performance", 14)
+    _title(ws, "Subscribe & Save", 14)
     if SR:
-        _sub(ws, "Source: Sellerise Subscribe & Save dashboard (weekly data, may lag up to a week). "
-                 "Active = subscribers at period end; New = new S&S buyers. Cancellations aren't "
-                 "reported, so start-of-month and cancelled are left blank.")
+        _sub(ws, "Source: Sellerise Subscribe & Save (weekly data, can lag by up to a week). "
+                 "Active is subscribers at month end; new is first-time S&S buyers.")
     else:
-        _sub(ws, "Source: Seller Central > Programs > Subscribe & Save > Performance. "
-                 "Not available from SP-API/AdLabs — enter the blue cells, or connect "
-                 "Sellerise to fill automatically.")
-        ws.cell(row=3, column=1, value="⚠ S&S figures are blank until entered or Sellerise "
-                                       "is connected.").font = F_NOTE
+        _sub(ws, "Source: Seller Central > Programs > Subscribe & Save. Connect Sellerise to "
+                 "fill this tab automatically, or type the figures into the blue cells.")
     s = M["sym"].strip()
-    ws.cell(row=9, column=1, value="A. By Product").font = F_SEC
+    ws.cell(row=9, column=1, value="By product").font = F_SEC
     _hdr(ws, 10, ["ASIN", "Product", "Enrolled in S&S?", "Seller Discount %",
                   "Active Subscriptions (start of month)", "New Subscriptions",
                   "Cancelled Subscriptions", "Active Subscriptions (end of month)", "Net Change",
@@ -339,7 +408,7 @@ def _subscribe_save(ws, P, money, M, sales_tot_ref, prev_sales, SR=None, trend_s
     for i, p in enumerate(P):
         r = 11 + i
         _put(ws, r, 1, p["asin"])
-        _put(ws, r, 2, p["title"])
+        _put(ws, r, 2, p.get("name") or p["title"])
         sn = (sns or {}).get(p["asin"])     # not `s` — that holds the currency symbol
         _put(ws, r, 3, ("Yes" if sn else "No") if sns is not None else "", font=F_IN)
         # Sellerise doesn't report the seller-funded discount: leave it for the user
@@ -389,14 +458,14 @@ def _subscribe_save(ws, P, money, M, sales_tot_ref, prev_sales, SR=None, trend_s
     elif sns:   # no start/cancel data: blank, not a misleading 0
         for c in (5, 7, 9, 14):
             _put(ws, t, c, None, INT, F_TOT, TOT_BG)
-    ws.cell(row=t + 1, column=1, value="Note: S&S revenue is already included in Ordered Sales; "
-                                       "'Discount Given' is informational and not deducted again "
-                                       "in the P&L." + (" Start-of-month and cancelled are "
-                                       "account totals (cancelled = start + new − end)."
-                                       if implied else "")).font = F_NOTE
+    ws.cell(row=t + 1, column=1, value="S&S revenue is already part of ordered sales; the discount "
+                                       "column is for information and is not deducted again."
+                                       + (" Start of month and cancelled are account totals "
+                                          "(cancelled = start + new - end)." if implied else "")
+            ).font = F_NOTE
     # B. 6-month trend
     rt = t + 3
-    ws.cell(row=rt, column=1, value="B. 6-Month Trend").font = F_SEC
+    ws.cell(row=rt, column=1, value="Last six months").font = F_SEC
     _hdr(ws, rt + 1, ["Month", "Active Subscriptions (end)", "New Subscriptions", "Cancelled",
                       "S&S Units", f"S&S Revenue ({s})", f"Total Ordered Sales ({s})",
                       "S&S % of Total Sales"])
@@ -441,13 +510,12 @@ def _subscribe_save(ws, P, money, M, sales_tot_ref, prev_sales, SR=None, trend_s
 
 def _product_pl(ws, P, money, M, ad_p0, SR=None):
     by_asin = (SR or {}).get("by_asin") or {}
-    _title(ws, "Profit & Loss by Product", 16)
-    _sub(ws, "Sales & units link from Sales by ASIN, ad spend from Advertising. "
-             + ("Returns, refunds, referral & FBA fees and COGS are from Sellerise (blue/yellow "
-                "cells stay editable)." if by_asin else
-                "Blue/yellow cells (returns, FBA fees, product cost) are inputs — fill from "
-                "your settlement report and cost sheet, or connect Sellerise."))
-    ws.cell(row=3, column=1, value="Referral fee rate (assumed)").font = F_TOT
+    _title(ws, "Profit by product", 16)
+    _sub(ws, "Sales and units come from Sales by ASIN and ad spend from Advertising. "
+             + ("Refunds, fees and product cost come from Sellerise." if by_asin else
+                "Refunds, fees and product cost are inputs from the settlement report and cost "
+                "sheet."))
+    ws.cell(row=3, column=1, value="Referral fee rate (assumed)").font = F_SUB
     _put(ws, 3, 3, M["referral"], PCT, F_IN, YELLOW)
     s = M["sym"].strip()
     _hdr(ws, 5, ["Product", "ASIN", "Units Sold", f"Sales ({s})", "Units Returned",
@@ -458,7 +526,7 @@ def _product_pl(ws, P, money, M, ad_p0, SR=None):
     SA = _q("Sales by ASIN")
     for i, p in enumerate(P):
         r = 6 + i
-        _put(ws, r, 1, p["title"])
+        _put(ws, r, 1, p.get("name") or p["title"])
         _put(ws, r, 2, p["asin"])
         s = by_asin.get(p["asin"])
         su = (s or {}).get("units") or 0
@@ -488,10 +556,9 @@ def _product_pl(ws, P, money, M, ad_p0, SR=None):
     _put(ws, t, 14, f"=IFERROR(M{t}/D{t},0)", PCT, F_TOT, TOT_BG)
     _put(ws, t, 15, f"=IFERROR(M{t}/C{t},0)", money, F_TOT, TOT_BG)
     _put(ws, t, 16, f"=IFERROR(E{t}/C{t},0)", PCT, F_TOT, TOT_BG)
-    ws.cell(row=t + 1, column=1, value="Note: Product P&L excludes account-level costs (storage, promotions, "
-                                       "tax adjustments, reimbursements) — see Profit & Payout. "
-                                       "Negative numbers = costs. Net profit is overstated until "
-                                       "FBA fees and COGS are entered.").font = F_NOTE
+    ws.cell(row=t + 1, column=1, value="Costs are shown in brackets. Account-level costs (storage, "
+                                       "promotions, tax, reimbursements) are in Profit & Payout."
+            ).font = F_NOTE
     _widths(ws, {"A": 32, "B": 13, "C": 10, "D": 13, "E": 10, "F": 11, "G": 13, "H": 13,
                  "I": 13, "J": 12, "K": 11, "L": 12, "M": 13, "N": 11, "O": 12, "P": 10})
     ws.freeze_panes = "C6"
@@ -500,34 +567,32 @@ def _product_pl(ws, P, money, M, ad_p0, SR=None):
 
 def _payout(ws, money, M, pl_tot, SR=None, ad_tot=None):
     acc = (SR or {}).get("account") or {}
-    _title(ws, "Account-level Profit & Settlement", 5)
-    _sub(ws, "Product lines link from Product P&L. "
-             + ("Promotions, storage fees and reimbursements are from Sellerise; blue lines stay "
-                "editable." if acc else
-                "Blue lines are inputs from your settlement report (or connect Sellerise)."))
-    _hdr(ws, 4, [f"Line Item", f"Amount ({M['sym'].strip()})", "% of Sales", "Notes"])
+    _title(ws, "Profit and payout", 5)
+    _sub(ws, "Product lines come from Product P&L. "
+             + ("Promotions, storage and reimbursements come from Sellerise." if acc else
+                "Blue lines are inputs from the settlement report."))
+    _hdr(ws, 4, ["", f"Amount ({M['sym'].strip()})", "% of sales", "Notes"], left=1)
+    ws.cell(row=4, column=4).alignment = Alignment(horizontal="left", vertical="bottom")
     PL = _q("Product P&L")
     if M.get("currency") == "INR":
-        tax_label, tax_note = "GST on Fees / TCS / TDS", "Tax adjustments – confirm with CA"
+        tax_label, tax_note = "GST on fees, TCS and TDS", "Confirm with the CA"
     else:
-        tax_label, tax_note = ("Tax adjustments (sales tax / withholding)",
-                               "Tax adjustments – confirm with accountant")
+        tax_label, tax_note = "Tax adjustments", "Sales tax or withholding; confirm with the accountant"
     lines = [
-        ("Gross Product Sales", f"={PL}!D{pl_tot}", True, "From Product P&L"),
-        ("Shipping / Gift-wrap Credits", 0, False, ""),
-        ("Promotional Rebates", -round(acc.get("promos", 0), 2), False,
-         "Coupons + Lightning Deal"),
+        ("Product sales", f"={PL}!D{pl_tot}", True, "From Product P&L"),
+        ("Shipping and gift-wrap credits", 0, False, ""),
+        ("Promotions", -round(acc.get("promos", 0), 2), False, "Coupons and deals"),
         ("Refunds", f"={PL}!F{pl_tot}", True, "From Product P&L"),
-        ("Amazon Referral Fees", f"={PL}!G{pl_tot}", True, "From Product P&L"),
-        ("FBA + Closing Fees", f"={PL}!I{pl_tot}", True, "From Product P&L"),
-        ("FBA Storage Fees", -round(acc.get("storage", 0), 2), False,
-         "Monthly + aged inventory surcharge"),
-        ("Advertising Spend", f"=-Advertising!E{ad_tot[0]}" if ad_tot else f"={PL}!J{pl_tot}",
-         True, (f'="All campaigns – incl. "&TEXT(Advertising!E{ad_tot[0]}-Advertising!E{ad_tot[1]},'
+        ("Referral fees", f"={PL}!G{pl_tot}", True, "From Product P&L"),
+        ("FBA and closing fees", f"={PL}!I{pl_tot}", True, "From Product P&L"),
+        ("Storage fees", -round(acc.get("storage", 0), 2), False,
+         "Monthly and aged-stock storage"),
+        ("Advertising", f"=-Advertising!E{ad_tot[0]}" if ad_tot else f"={PL}!J{pl_tot}",
+         True, (f'="All campaigns, including "&TEXT(Advertising!E{ad_tot[0]}-Advertising!E{ad_tot[1]},'
                 f'"{M["sym"].strip()}#,##0")&" not tied to a listed product"') if ad_tot
          else "From Product P&L"),
         ("Reimbursements", round(acc.get("reimbursements", 0), 2), False,
-         "Lost / damaged inventory"),
+         "Lost or damaged stock"),
         (tax_label, 0, False, tax_note),
     ]
     for i, (label, val, linked, note) in enumerate(lines):
@@ -536,44 +601,38 @@ def _payout(ws, money, M, pl_tot, SR=None, ad_tot=None):
         _put(ws, r, 2, val, money, F_LINK if linked else F_IN)
         _put(ws, r, 3, f"=IFERROR(B{r}/$B$5,0)", PCT)
         _put(ws, r, 4, note, font=F_NOTE)
-    _total_row(ws, 15, 4, "NET AMAZON PAYOUT")
+    _total_row(ws, 15, 4, "Net payout from Amazon")
     _put(ws, 15, 2, "=SUM(B5:B14)", money, F_TOT, TOT_BG)
     _put(ws, 15, 3, "=IFERROR(B15/$B$5,0)", PCT, F_TOT, TOT_BG)
-    _put(ws, 16, 1, "Less: Cost of Goods Sold")
+    _put(ws, 16, 1, "Cost of goods")
     _put(ws, 16, 2, f"={PL}!L{pl_tot}", money, F_LINK)
     _put(ws, 16, 3, "=IFERROR(B16/$B$5,0)", PCT)
     _put(ws, 16, 4, "From Product P&L", font=F_NOTE)
-    _total_row(ws, 17, 4, "NET PROFIT")
+    _total_row(ws, 17, 4, "Net profit")
     _put(ws, 17, 2, "=B15+B16", money, F_TOT, TOT_BG)
     _put(ws, 17, 3, "=IFERROR(B17/$B$5,0)", PCT, F_TOT, TOT_BG)
     if acc:
-        _put(ws, 19, 1, "Reference: actual settlement deposits this month (Sellerise)")
+        _put(ws, 19, 1, "Settlement deposits this month, for reference")
         _put(ws, 19, 2, round(acc.get("payout_deposits", 0), 2), money, F_IN)
-        _put(ws, 19, 4, "By deposit date — settlement timing differs from order-date sales",
-             font=F_NOTE)
+        _put(ws, 19, 4, "By deposit date, so timing differs from order-date sales", font=F_NOTE)
         if acc.get("not_all_cog"):
-            ws.cell(row=20, column=1, value="⚠ Sellerise flags COGS as incomplete for some "
-                                            "products — check COGS / Unit in Product P&L."
-                    ).font = F_NOTE
-    _widths(ws, {"A": 42, "B": 16, "C": 11, "D": 38})
+            ws.cell(row=20, column=1, value="Sellerise is missing product costs for some items, so "
+                                            "cost of goods is understated. Check COGS per unit in "
+                                            "Product P&L.").font = F_NOTE
+    _widths(ws, {"A": 34, "B": 15, "C": 11, "D": 52})
 
 
 # ====================================================== derived (formulas) ===
 
 def _product_performance(ws, P, money, M, ad_p0, sns_t):
-    _title(ws, "Product Performance – everything about each product on one row", 24)
-    _sub(ws, "All numbers link to the detail tabs. Read across a row to see a product's sales, "
-             "ads, S&S, returns, stock and profit. Column X suggests the next action.")
-    groups = [(3, 9, "SALES & TRAFFIC", "sales"), (10, 14, "ADVERTISING", "ads"),
-              (15, 17, "SUBSCRIBE & SAVE", "sns"), (18, 21, "RETURNS & STOCK", "stock"),
-              (22, 23, "PROFIT", "profit"), (24, 24, "NEXT STEP", "next")]
-    for c1, c2, label, key in groups:
+    _title(ws, "Product performance", 24)
+    _sub(ws, "Every figure links to the detail tabs. The last column suggests a next step.")
+    groups = [(3, 9, "Sales and traffic"), (10, 14, "Advertising"), (15, 17, "Subscribe & Save"),
+              (18, 21, "Returns and stock"), (22, 23, "Profit"), (24, 24, "")]
+    for c1, c2, label in groups:
         for c in range(c1, c2 + 1):
-            cell = ws.cell(row=4, column=c)
-            cell.fill = PatternFill("solid", fgColor=GROUP[key])
-            cell.border = BORDER
-        ws.cell(row=4, column=c1, value=label).font = F_H
-        ws.cell(row=4, column=c1).alignment = Alignment(horizontal="center")
+            ws.cell(row=4, column=c).border = Border(bottom=_hair)
+        ws.cell(row=4, column=c1, value=label or None).font = F_GROUP
         if c2 > c1:
             ws.merge_cells(start_row=4, start_column=c1, end_row=4, end_column=c2)
     s = M["sym"].strip()
@@ -582,14 +641,14 @@ def _product_performance(ws, P, money, M, ad_p0, sns_t):
                  f"Ad Sales ({s})", "ACoS", "TACoS", "Organic Sales %", "S&S Units",
                  "S&S % of Units", "Active Subscribers", "Return Rate", "Stock Available",
                  "Days of Cover", "Stock Status", f"Net Profit ({s})", "Net Margin %",
-                 "Suggested Action"])
+                 "Next Step"])
     SA, AD, SS, PL, INV = (_q("Sales by ASIN"), _q("Advertising"), _q("Subscribe & Save"),
                            _q("Product P&L"), "Inventory")
     n = len(P)
     t = 6 + n
     for i, p in enumerate(P):
         r, sa, ad, ss, pl, iv = 6 + i, 5 + i, ad_p0 + i, 11 + i, 6 + i, 5 + i
-        _put(ws, r, 1, p["title"])
+        _put(ws, r, 1, p.get("name") or p["title"])
         _put(ws, r, 2, p["asin"])
         _put(ws, r, 3, f"={SA}!G{sa}", money, F_LINK)
         _put(ws, r, 4, f"={SA}!L{sa}", money, F_LINK)
@@ -612,12 +671,12 @@ def _product_performance(ws, P, money, M, ad_p0, sns_t):
         _put(ws, r, 21, f"={INV}!J{iv}", None, F_LINK)
         _put(ws, r, 22, f"={PL}!M{pl}", money, F_LINK)
         _put(ws, r, 23, f"={PL}!N{pl}", PCT, F_LINK)
-        _put(ws, r, 24, (f'=IF(U{r}="{NO_SKU}","Check listing – no FBA SKU",'
-                         f'IF(U{r}="OUT OF STOCK","Restock urgently",IF(U{r}="RESTOCK NOW",'
-                         f'"Send inbound shipment",IF(L{r}>0.35,"Cut ad bids – ACoS high",'
-                         f'IF(R{r}>0.05,"Check returns / packaging",IF({SS}!C{ss}="No",'
-                         f'"Enrol in Subscribe & Save",IF(E{r}<-0.05,"Investigate sales drop",'
-                         f'"On track – scale up")))))))'))
+        _put(ws, r, 24, (f'=IF(U{r}="{NO_SKU}","Check the listing (no FBA SKU)",'
+                         f'IF(U{r}="{OUT}","Restock urgently",IF(U{r}="{LOW}",'
+                         f'"Send an inbound shipment",IF(L{r}>0.35,"Trim bids, ACoS is high",'
+                         f'IF(R{r}>0.05,"Look at returns and packaging",IF({SS}!C{ss}="No",'
+                         f'"Enrol in Subscribe & Save",IF(E{r}<-0.05,"Find the cause of the drop",'
+                         f'"On track")))))))'))
     _total_row(ws, t, 24)
     a, b = 6, 5 + n
     for c, col, fmt in ((3, "C", money), (4, "D", money), (6, "F", INT), (7, "G", INT),
@@ -647,27 +706,27 @@ def _scorecard_rows(M, sa_t, ad_a_tot, sns_t, pl_t, n_inv):
     s = M["sym"].strip()
     inv_rng = f"Inventory!J5:J{4 + n_inv}"
     return [
-        (f"Ordered Sales ({s})", f"={SA}!G{sa_t}", "money", "m"),
-        ("Units Ordered", f"={SA}!F{sa_t}", "int", "m"),
+        ("Sales", f"={SA}!G{sa_t}", "money", "m"),
+        ("Units", f"={SA}!F{sa_t}", "int", "m"),
         ("Orders", f"={SA}!H{sa_t}", "int", "m"),
-        ("Sessions (visits)", f"={SA}!D{sa_t}", "int", "m"),
-        ("Conversion Rate", "=IFERROR(E14/E15,0)", "pct", "p"),
-        (f"Avg Selling Price ({s})", "=IFERROR(E12/E13,0)", "money", "m"),
-        ("Buy Box %", f"={SA}!J{sa_t}", "pct", "p"),
-        (f"Ad Spend ({s})", f"={AD}!E{ad_a_tot}", "money", "m"),
-        (f"Ad Sales ({s})", f"={AD}!F{ad_a_tot}", "money", "m"),
-        ("ACoS (Ad Spend ÷ Ad Sales)", "=IFERROR(E19/E20,0)", "pct", "p"),
-        ("TACoS (Ad Spend ÷ Total Sales)", "=IFERROR(E19/E12,0)", "pct", "p"),
-        ("Organic Sales % (not from ads)", "=IFERROR(1-E20/E12,0)", "pct", "p"),
-        (f"S&S Revenue ({s})", f"={SS}!K{sns_t}", "money", "m"),
-        ("S&S Active Subscribers", f"={SS}!H{sns_t}", "int", "m"),
-        ("S&S % of Total Sales", "=IFERROR(E24/E12,0)", "pct", "p"),
-        ("Return Rate", f"={PL}!P{pl_t}", "pct", "p"),
-        (f"Net Amazon Payout ({s})", f"={PP}!B15", "money", "m"),
-        (f"Net Profit ({s})", f"={PP}!B17", "money", "m"),
-        ("Net Margin %", "=IFERROR(E29/E12,0)", "pct", "p"),
-        ("Products Out of Stock / Need Restock",
-         f'=COUNTIF({inv_rng},"OUT OF STOCK")+COUNTIF({inv_rng},"RESTOCK NOW")', "int", "m"),
+        ("Sessions", f"={SA}!D{sa_t}", "int", "m"),
+        ("Conversion", "=IFERROR(E14/E15,0)", "pct", "p"),
+        ("Average price", "=IFERROR(E12/E13,0)", "money", "m"),
+        ("Buy Box", f"={SA}!J{sa_t}", "pct", "p"),
+        ("Ad spend", f"={AD}!E{ad_a_tot}", "money", "m"),
+        ("Ad sales", f"={AD}!F{ad_a_tot}", "money", "m"),
+        ("ACoS", "=IFERROR(E19/E20,0)", "pct", "p"),
+        ("TACoS", "=IFERROR(E19/E12,0)", "pct", "p"),
+        ("Organic share of sales", "=IFERROR(1-E20/E12,0)", "pct", "p"),
+        ("S&S revenue", f"={SS}!K{sns_t}", "money", "m"),
+        ("S&S subscribers", f"={SS}!H{sns_t}", "int", "m"),
+        ("S&S share of sales", "=IFERROR(E24/E12,0)", "pct", "p"),
+        ("Return rate", f"={PL}!P{pl_t}", "pct", "p"),
+        ("Net payout", f"={PP}!B15", "money", "m"),
+        ("Net profit", f"={PP}!B17", "money", "m"),
+        ("Net margin", "=IFERROR(E29/E12,0)", "pct", "p"),
+        ("Products out of stock or low",
+         f'=COUNTIF({inv_rng},"{OUT}")+COUNTIF({inv_rng},"{LOW}")', "int", "m"),
     ]
 
 
@@ -703,294 +762,322 @@ def _prev_formula(r, sns_prev_row):
 
 def _summary(wb, ws, data, money, M, P, D_len, refs):
     sa_t, ad_a_tot, sns_t, pl_t, pp_t, sns_rt = refs
-    _title(ws, f"Amazon Monthly Performance Report – {M['month_label']}", 13)
-    cur = M.get("currency") or "—"
-    _sub(ws, f"Client: {M['client']}  |  Marketplace: {M['marketplace']}  |  Period: "
-             f"{M['period']}  |  Currency: {cur}  |  Generated {M['generated']} by Amazon Ops")
+    _title(ws, M["client"], 13)
+    bits = ["Amazon monthly report", M["month_label"], M.get("marketplace") or "",
+            M.get("currency") or "", f"Prepared {M['generated']}"]
+    _sub(ws, "   ·   ".join(b for b in bits if b))
     rows = _scorecard_rows(M, sa_t, ad_a_tot, sns_t, pl_t, len(P))
     prev = _prev_values(data)
     fmt = {"money": money, "int": INT, "pct": PCT}
+    pm = M["prev_label"][:3]
+    sym = M["sym"]
 
-    # --- scorecard (rows 11-31) ---
-    ws.cell(row=10, column=2, value="Monthly Scorecard").font = F_SEC
-    for c, h in ((2, "KPI"), (5, M["month_label"][:3] + " " + str(M["year"])),
-                 (6, M["prev_label"]), (7, "Change"), (8, "% Change")):
-        cell = ws.cell(row=11, column=c, value=h)
-        cell.font, cell.fill, cell.border = F_H, PatternFill("solid", fgColor=NAVY), BORDER
-    for c in (3, 4):
-        ws.cell(row=11, column=c).fill = PatternFill("solid", fgColor=NAVY)
-    ws.merge_cells("B11:D11")
-    for i, (label, f_cur, fk, kind) in enumerate(rows):
-        r = 12 + i
-        _put(ws, r, 2, label, fill=ROW_BG)
-        for c in (3, 4):
-            ws.cell(row=r, column=c).fill = PatternFill("solid", fgColor=ROW_BG)
-        ws.merge_cells(start_row=r, start_column=2, end_row=r, end_column=4)
-        _put(ws, r, 5, f_cur, fmt[fk], F_LINK, ROW_BG)
-        pvv = _prev_formula(r, sns_rt + 6) or prev[i]
-        _put(ws, r, 6, pvv if pvv is not None else "", fmt[fk], F_IN, ROW_BG)
-        if kind == "m":
-            signed = (f'+"{M["sym"]}"#,##0;-"{M["sym"]}"#,##0;-' if fk == "money"
-                      else '+#,##0;-#,##0;-')
-            _put(ws, r, 7, f'=IF(N(F{r})=0,"",E{r}-F{r})', signed, None, ROW_BG)
-            _put(ws, r, 8, f'=IF(N(F{r})=0,"",E{r}/F{r}-1)', CHG, None, ROW_BG)
-        else:
-            _put(ws, r, 7, f'=IF(F{r}="","",(E{r}-F{r})*100)', PTS, None, ROW_BG)
-            _put(ws, r, 8, "", None, None, ROW_BG)
-    ws.cell(row=32, column=2, value="Green = better than last month, red = worse. For ACoS, "
-                                    "TACoS, returns and stockouts, lower is better. 'pts' = "
-                                    "percentage points. Blank prior-month cells = not available "
-                                    "in v1 (enter manually if needed).").font = F_NOTE
-
-    # --- headline cards (rows 4-6) ---
-    cards = [(2, "TOTAL SALES", "E12", "m", money), (4, "UNITS SOLD", "E13", "m", INT),
-             (6, "NET PROFIT", "E29", "m", money), (8, "ACoS", "E21", "p_low", PCT),
-             (10, "S&S REVENUE", "E24", "m", money), (12, "CONVERSION RATE", "E16", "p", PCT)]
+    # --- headline figures (rows 4-6): label, figure, change vs last month ---
+    cards = [(2, "Sales", "E12", "m", money), (4, "Units", "E13", "m", INT),
+             (6, "Net profit", "E29", "m", money), (8, "ACoS", "E21", "p", PCT),
+             (10, "S&S revenue", "E24", "m", money), (12, "Conversion", "E16", "p", PCT)]
     for col, label, ref, kind, f in cards:
         prow = ref[1:]
         for rr in (4, 5, 6):
-            for cc in (col, col + 1):
-                ws.cell(row=rr, column=cc).fill = PatternFill("solid", fgColor=CARD_BG)
             ws.merge_cells(start_row=rr, start_column=col, end_row=rr, end_column=col + 1)
+        for cc in (col, col + 1):
+            ws.cell(row=4, column=cc).border = Border(top=_ink)
         c4 = ws.cell(row=4, column=col, value=label)
-        c4.font = Font(name=FN, size=9, bold=True, color=GREY)
+        c4.font = F_GROUP
         c5 = ws.cell(row=5, column=col, value=f"={ref}")
-        c5.font, c5.number_format = Font(name=FN, size=18, bold=True, color=NAVY), f
+        c5.font, c5.number_format = Font(name=SERIF, size=20, color=INK), f
         if kind == "m":
-            d = (f'=IF(N(F{prow})=0,"",IF(E{prow}>=F{prow},"▲ ","▼ ")&'
-                 f'TEXT(ABS(E{prow}/F{prow}-1),"0.0%")&" vs {M["prev_label"][:3]}")')
-        elif kind == "p_low":
-            d = (f'=IF(F{prow}="","",IF(E{prow}<=F{prow},"▼ ","▲ ")&'
-                 f'TEXT(ABS(E{prow}-F{prow})*100,"0.0")&" pts vs {M["prev_label"][:3]}")')
+            d = (f'=IF(N(F{prow})=0,"",TEXT(E{prow}/F{prow}-1,"+0.0%;-0.0%;0.0%")'
+                 f'&" vs {pm}")')
         else:
-            d = (f'=IF(F{prow}="","",IF(E{prow}>=F{prow},"▲ ","▼ ")&'
-                 f'TEXT(ABS(E{prow}-F{prow})*100,"0.0")&" pts vs {M["prev_label"][:3]}")')
+            d = (f'=IF(F{prow}="","",TEXT((E{prow}-F{prow})*100,"+0.0;-0.0;0.0")'
+                 f'&" pts vs {pm}")')
         c6 = ws.cell(row=6, column=col, value=d)
-        c6.font = Font(name=FN, size=9, bold=True, color=GREY)
+        c6.font = Font(name=FN, size=9, color=MUTED)
         for cc in (c4, c5, c6):
-            cc.alignment = Alignment(horizontal="center")
-    ws.cell(row=8, column=2, value="How to read this report: start with the cards and scorecard "
-                                   "here, then open 'Product Performance' to see each product on "
-                                   "one row. Terms are explained in 'Guide & Glossary'.").font = F_SUB
+            cc.alignment = Alignment(horizontal="left", vertical="bottom", indent=0)
+    ws.row_dimensions[4].height = 16
+    ws.row_dimensions[5].height = 30
 
-    # --- top 5 products by sales (J10:M16) ---
+    # --- scorecard (rows 10-31) ---
+    ws.cell(row=10, column=2, value="Scorecard").font = F_SEC
+    for c, h, al in ((2, "", "left"), (5, M["month_label"][:3] + " " + str(M["year"]), "right"),
+                     (6, M["prev_label"], "right"), (7, "Change", "right"),
+                     (8, "% change", "right")):
+        cell = ws.cell(row=11, column=c, value=h or None)
+        cell.font, cell.border = F_H, HEAD_BORDER
+        cell.alignment = Alignment(horizontal=al, vertical="bottom")
+    for c in (3, 4):
+        ws.cell(row=11, column=c).border = HEAD_BORDER
+    ws.merge_cells("B11:D11")
+    for i, (label, f_cur, fk, kind) in enumerate(rows):
+        r = 12 + i
+        _put(ws, r, 2, label)
+        for c in (3, 4):
+            ws.cell(row=r, column=c).border = BORDER
+        ws.merge_cells(start_row=r, start_column=2, end_row=r, end_column=4)
+        _put(ws, r, 5, f_cur, fmt[fk], F_CALC)
+        pvv = _prev_formula(r, sns_rt + 6) or prev[i]
+        _put(ws, r, 6, pvv if pvv is not None else "", fmt[fk], F_PREV)
+        if kind == "m":
+            signed = (f'+"{sym}"#,##0;-"{sym}"#,##0;"–"' if fk == "money"
+                      else '+#,##0;-#,##0;"–"')
+            _put(ws, r, 7, f'=IF(N(F{r})=0,"",E{r}-F{r})', signed)
+            _put(ws, r, 8, f'=IF(N(F{r})=0,"",E{r}/F{r}-1)', CHG)
+        else:
+            _put(ws, r, 7, f'=IF(F{r}="","",(E{r}-F{r})*100)', PTS)
+            _put(ws, r, 8, "")
+    ws.cell(row=32, column=2, value="Green is better than last month and red is worse. For ACoS, "
+                                    "TACoS, return rate and stock-outs, lower is better. Blank "
+                                    "cells in the last-month column had no source data."
+            ).font = F_NOTE
+
+    # --- top products (J10:M16) ---
     PP = _q("Product Performance")
     n = len(P)
-    ws.cell(row=10, column=10, value="Top 5 Products by Sales").font = F_SEC
-    for c, h in ((10, "Product"), (12, f"Sales ({M['sym'].strip()})"), (13, "Share")):
-        cell = ws.cell(row=11, column=c, value=h)
-        cell.font, cell.fill, cell.border = F_H, PatternFill("solid", fgColor=NAVY), BORDER
-    ws.cell(row=11, column=11).fill = PatternFill("solid", fgColor=NAVY)
+    ws.cell(row=10, column=10, value="Top products").font = F_SEC
+    for c, h, al in ((10, "", "left"), (12, "Sales", "right"), (13, "Share", "right")):
+        cell = ws.cell(row=11, column=c, value=h or None)
+        cell.font, cell.border = F_H, HEAD_BORDER
+        cell.alignment = Alignment(horizontal=al, vertical="bottom")
+    ws.cell(row=11, column=11).border = HEAD_BORDER
     ws.merge_cells("J11:K11")
     rng_s, rng_a = f"{PP}!$C$6:$C${5 + n}", f"{PP}!$A$6:$A${5 + n}"
     for k in range(1, min(5, n) + 1):
         r = 11 + k
         _put(ws, r, 12, f"=LARGE({rng_s},{k})", money)
         _put(ws, r, 10, f"=IFERROR(INDEX({rng_a},MATCH(L{r},{rng_s},0)),\"\")")
+        ws.cell(row=r, column=11).border = BORDER
         ws.merge_cells(start_row=r, start_column=10, end_row=r, end_column=11)
         _put(ws, r, 13, f"=IFERROR(L{r}/E12,0)", PCT)
 
-    # --- products needing attention (J18:M27) ---
-    ws.cell(row=18, column=10, value="Products Needing Attention").font = F_SEC
-    for c, h in ((10, "Product"), (12, "Suggested Action")):
+    # --- needs attention (J18:M27) ---
+    ws.cell(row=18, column=10, value="Next steps").font = F_SEC
+    for c in (10, 11, 12, 13):
+        ws.cell(row=19, column=c).border = HEAD_BORDER
+    for c, h in ((10, "Product"), (12, "Suggested")):
         cell = ws.cell(row=19, column=c, value=h)
-        cell.font, cell.fill, cell.border = F_H, PatternFill("solid", fgColor=NAVY), BORDER
-    for c in (11, 13):
-        ws.cell(row=19, column=c).fill = PatternFill("solid", fgColor=NAVY)
+        cell.font, cell.alignment = F_H, Alignment(horizontal="left", vertical="bottom")
     ws.merge_cells("J19:K19")
     ws.merge_cells("L19:M19")
     for k in range(min(8, n)):
         r = 20 + k
         _put(ws, r, 10, f"={PP}!A{6 + k}")
+        _put(ws, r, 11, None)
         ws.merge_cells(start_row=r, start_column=10, end_row=r, end_column=11)
-        _put(ws, r, 12, f"={PP}!X{6 + k}", font=Font(name=FN, size=9))
+        _put(ws, r, 12, f"={PP}!X{6 + k}", font=Font(name=FN, size=9, color=INK))
+        _put(ws, r, 13, None)
         ws.merge_cells(start_row=r, start_column=12, end_row=r, end_column=13)
 
-    ws.cell(row=34, column=2, value="Charts").font = F_SEC
-
-    # --- key highlights (row 52+) — generated from the data ---
-    ws.cell(row=52, column=2, value=f"Key Highlights – {M['month_label'].split()[0]}").font = F_SEC
+    # --- notes on the month (row 52+) ---
+    ws.cell(row=52, column=2, value=f"Notes on {M['month_label'].split()[0]}").font = F_SEC
     for i, text in enumerate(_highlights(data, M)):
         r = 53 + i
-        ws.cell(row=r, column=2, value=f"{i + 1}. {text}").font = F_CALC
+        c = ws.cell(row=r, column=2, value=f"{i + 1}.  {text}")
+        c.font, c.alignment = F_CALC, Alignment(wrap_text=True, vertical="top")
         ws.merge_cells(start_row=r, start_column=2, end_row=r, end_column=13)
+        ws.row_dimensions[r].height = 15 if len(text) < 120 else 28
     _widths(ws, {"A": 2, **{c: 12.5 for c in "BCDEFGHIJKLM"}})
-    ws.freeze_panes = "A3"
+
+
+def _join(items, limit=3):
+    items = list(items)
+    if len(items) > limit:
+        rest = len(items) - limit
+        items = items[:limit] + [f"{rest} other{'s' if rest > 1 else ''}"]
+    if len(items) <= 1:
+        return "".join(items)
+    return ", ".join(items[:-1]) + " and " + items[-1]
 
 
 def _highlights(data, M):
+    """Plain-English notes on the month, in the voice of an account manager."""
     t, pv = data["totals"], data["prev"]
     P = data["asins"]
-    sym = M["sym"]
+    sym, pm = M["sym"], M["prev_label"].split()[0]
+    nm = lambda p: p.get("name") or p["title"]
     out = []
     if pv.get("sales"):
-        ch = (t["sales"] / pv["sales"] - 1) if pv["sales"] else 0
-        lead = P[0]["title"] if P else ""
-        out.append(f"Sales {'grew' if ch >= 0 else 'fell'} {abs(ch):.1%} vs {M['prev_label']} "
-                   f"to {sym}{t['sales']:,.0f}" + (f", led by {lead}." if lead else "."))
+        ch = t["sales"] / pv["sales"] - 1
+        line = (f"Sales were {sym}{t['sales']:,.0f}, {'up' if ch >= 0 else 'down'} "
+                f"{abs(ch):.1%} on {pm}.")
+        if P and P[0].get("sales"):
+            line += f" {nm(P[0])} sold the most at {sym}{P[0]['sales']:,.0f}."
+        out.append(line)
     elif t.get("sales"):
-        out.append(f"Ordered sales of {sym}{t['sales']:,.0f} from {t['units']:,} units this month.")
-    oos = [p["title"] for p in P if p.get("stock_status") == "OUT OF STOCK"]
-    low = [p["title"] for p in P if p.get("stock_status") == "RESTOCK NOW"]
+        out.append(f"Sales were {sym}{t['sales']:,.0f} from {t['units']:,} units.")
+    oos = [nm(p) for p in P if p.get("stock_status") == OUT]
+    low = [nm(p) for p in P if p.get("stock_status") == LOW]
     if oos or low:
-        bits = []
+        parts = []
         if oos:
-            bits.append(f"out of stock: {', '.join(oos[:3])}")
+            parts.append(f"{_join(oos)} {'is' if len(oos) == 1 else 'are'} out of stock")
         if low:
-            bits.append(f"low (restock now): {', '.join(low[:3])}")
-        out.append("Inventory — " + "; ".join(bits) + ".")
+            parts.append(f"{_join(low)} {'needs' if len(low) == 1 else 'need'} restocking soon")
+        text = "; ".join(parts)
+        out.append(text[:1].upper() + text[1:] + ".")
     if t.get("ad_sales"):
         acos = t["ad_spend"] / t["ad_sales"]
-        line = f"Ads: {sym}{t['ad_spend']:,.0f} spend → {sym}{t['ad_sales']:,.0f} ad sales (ACoS {acos:.1%})"
+        line = (f"Ads cost {sym}{t['ad_spend']:,.0f} and brought in {sym}{t['ad_sales']:,.0f}, "
+                f"an ACoS of {acos:.1%}")
         if pv.get("ad_sales"):
             pacos = pv["ad_spend"] / pv["ad_sales"]
-            line += f", {'down' if acos <= pacos else 'up'} {abs(acos - pacos) * 100:.1f} pts vs {M['prev_label']}"
+            line += f" ({abs(acos - pacos) * 100:.1f} pts {'lower' if acos <= pacos else 'higher'} than {pm})"
         out.append(line + ".")
-    hi = [p["title"] for p in P if p.get("ad_sales") and p["ad_spend"] / p["ad_sales"] > 0.35]
+    hi = [nm(p) for p in P if p.get("ad_sales") and p["ad_spend"] / p["ad_sales"] > 0.35]
     if hi:
-        out.append(f"High ACoS (>35%) on {', '.join(hi[:3])} — review bids.")
+        out.append(f"ACoS is above 35% on {_join(hi)}; bids there need trimming.")
     sess, ords = sum(p["sessions"] for p in P), sum(p["orders"] for p in P)
     if pv.get("sessions") and pv.get("orders") and sess:
         c0, c1 = pv["orders"] / pv["sessions"], ords / sess
-        out.append(f"Conversion {c1:.1%} ({'up' if c1 >= c0 else 'down'} "
-                   f"{abs(c1 - c0) * 100:.1f} pts vs {M['prev_label']}).")
+        out.append(f"Conversion was {c1:.1%}, {abs(c1 - c0) * 100:.1f} pts "
+                   f"{'up' if c1 >= c0 else 'down'} on {pm}.")
     if not M.get("has_spapi"):
-        out.append("No SP-API seller account matched this ads profile — sales, traffic and "
-                   "inventory are empty. Connect the seller account in Inventory to fill them.")
+        out.append("This ads profile isn't linked to a seller account yet, so sales, traffic and "
+                   "stock are empty.")
     SR = data.get("sellerise")
     if SR and SR.get("sns"):
         listed = [SR["sns"][p["asin"]] for p in P if p["asin"] in SR["sns"]]
         act = sum(int(x["active"]) for x in listed)
         rev = sum(x["revenue"] for x in listed)
-        out.append(f"Subscribe & Save: {act:,.0f} active subscribers, {sym}{rev:,.0f} S&S revenue "
-                   "(Sellerise).")
+        out.append(f"Subscribe & Save brought in {sym}{rev:,.0f} from {act:,} active subscribers.")
     if SR and (SR.get("account") or {}).get("not_all_cog"):
-        out.append("COGS is incomplete in Sellerise for some products — net profit is "
-                   "overstated until product costs are set.")
+        out.append("Product costs are missing in Sellerise for some items, so profit is shown "
+                   "before those costs.")
     if not SR:
-        out.append("Subscribe & Save, settlement fees and product cost are not in SP-API/AdLabs "
-                   "— enter them in the blue/yellow cells, or connect Sellerise.")
+        out.append("Subscribe & Save, fees and product costs come from Sellerise; until it is "
+                   "connected they are left as inputs.")
     return out[:6]
 
 
 # ============================================================= static tabs ===
 
 def _action_log(ws, data, M):
-    _title(ws, "Actions Taken & Next Month Plan", 5)
-    _sub(ws, f"Client: {M['client']}  |  Marketplace: {M['marketplace']}  |  Period: {M['period']}")
-    _hdr(ws, 4, ["Date", "Area", "Action Taken", "Reason", "Result / Status"])
+    _title(ws, "Actions and plan", 5)
+    _sub(ws, "   ·   ".join(b for b in (M["client"], M.get("marketplace"), M["period"]) if b))
+    ws.cell(row=3, column=1, value=f"Work done in {M['month_label'].split()[0]}").font = F_SEC
+    _hdr(ws, 4, ["Date", "Area", "What was done", "Why", "Result"], left=5)
     for r in range(5, 11):
         for c in range(1, 6):
-            _put(ws, r, c, "", "DD-MMM-YY" if c == 1 else None, F_IN)
-    ws.cell(row=11, column=1, value="Add this month's actions above (agency notes).").font = F_NOTE
+            _put(ws, r, c, "", "d mmm" if c == 1 else None, F_IN)
     ws.cell(row=13, column=1, value=f"Plan for {M['next_label']}").font = F_SEC
-    _hdr(ws, 14, ["Priority", "Area", "Planned Action", "Goal", "Owner"])
+    _hdr(ws, 14, ["Priority", "Area", "Action", "Aim", "Owner"], left=5)
     plan = []
     P = data["asins"]
-    oos = [p["title"] for p in P if p.get("stock_status") in ("OUT OF STOCK", "RESTOCK NOW")]
-    if oos:
-        plan.append(("High", "Inventory", "Send restock for: " + ", ".join(oos[:4]),
-                     "No stockouts", "Agency"))
-    hi = [p["title"] for p in P if p.get("ad_sales") and p["ad_spend"] / p["ad_sales"] > 0.35]
+    nm = lambda p: p.get("name") or p["title"]
+    need = [nm(p) for p in P if p.get("stock_status") in (OUT, LOW)]
+    if need:
+        plan.append(("High", "Inventory", f"Send stock for {_join(need, 4)}",
+                     "No stock-outs next month", "Agency"))
+    hi = [nm(p) for p in P if p.get("ad_sales") and p["ad_spend"] / p["ad_sales"] > 0.35]
     if hi:
-        plan.append(("High", "Advertising", "Cut bids on ACoS > 35%: " + ", ".join(hi[:4]),
-                     "Lower TACoS", "Agency"))
-    drop = [p["title"] for p in P if p.get("last_sales") and p["sales"] < p["last_sales"] * 0.95]
+        plan.append(("High", "Advertising", f"Trim bids on {_join(hi, 4)}",
+                     "Bring ACoS under 35%", "Agency"))
+    drop = [nm(p) for p in P if p.get("last_sales") and p["sales"] < p["last_sales"] * 0.95]
     if drop:
-        plan.append(("Medium", "Sales", "Investigate sales drop: " + ", ".join(drop[:4]),
-                     "Recover sales", "Agency"))
-    over = [p["title"] for p in P if p.get("stock_status") == "OVERSTOCK"]
+        plan.append(("Medium", "Sales", f"Find out why sales fell on {_join(drop, 4)}",
+                     "Win the sales back", "Agency"))
+    over = [nm(p) for p in P if p.get("stock_status") == OVER]
     if over:
-        plan.append(("Low", "Inventory", "Promote / clear slow stock: " + ", ".join(over[:4]),
-                     "Avoid aged storage fees", "Client approval"))
-    plan.append(("Medium", "Subscribe & Save", "Review S&S enrolment and discounts",
-                 "Grow repeat revenue", "Agency + Client"))
+        plan.append(("Low", "Inventory", f"Run a deal to clear {_join(over, 4)}",
+                     "Avoid aged-stock fees", "Client to approve"))
+    plan.append(("Medium", "Subscribe & Save", "Review which products are enrolled and the "
+                 "discount on each", "More repeat orders", "Agency and client"))
     for i, row in enumerate(plan[:8]):
         for c, v in enumerate(row, start=1):
-            _put(ws, 15 + i, c, v, font=F_IN)
-    _widths(ws, {"A": 12, "B": 18, "C": 60, "D": 30, "E": 22})
+            cell = _put(ws, 15 + i, c, v, font=F_CALC)
+            cell.alignment = Alignment(wrap_text=True, vertical="top")
+    _widths(ws, {"A": 11, "B": 18, "C": 62, "D": 28, "E": 18})
     return min(len(plan), 8)
 
 
 _GUIDE_TABS = [
-    ("Summary", "Headline cards, scorecard vs last month, top products, products needing "
-                "attention, charts, highlights", "Calculated from the other tabs"),
+    ("Summary", "Headline figures, the scorecard against last month, top products, next steps, "
+                "charts and notes", "Worked out from the other tabs"),
     ("Product Performance", "One row per product: sales, ads, S&S, returns, stock, profit and a "
-                            "suggested action", "Calculated from the other tabs"),
-    ("Product P&L", "Profit per product after Amazon fees, ads, returns and product cost",
-     "Sellerise fees / refunds / COGS + client's cost sheet"),
-    ("Subscribe & Save", "Subscriptions, S&S units and revenue by product, plus a 6-month trend",
-     "Sellerise Subscribe & Save (Seller Central > Programs > Subscribe & Save)"),
-    ("Sales by ASIN", "Raw sales and traffic by product",
-     "SP-API Business Reports > Detail Page Sales and Traffic by Child Item"),
-    ("Daily Trend", "Day-by-day sales and traffic", "SP-API Business Reports > Sales and Traffic by Date"),
-    ("Advertising", "Ads by campaign, by product and top search terms",
-     "AdLabs (Amazon Ads reports)"),
-    ("Inventory", "Stock, days of cover and restock status", "SP-API FBA Inventory (live)"),
-    ("Profit & Payout", "Account-level settlement: what Amazon paid out and net profit",
-     "Linked + Sellerise settlement data"),
-    ("Action Log", "What was done this month and the plan for next month",
-     "Agency notes (plan pre-filled from the data)"),
+                            "suggested next step", "Worked out from the other tabs"),
+    ("Product P&L", "Profit per product after fees, ads, refunds and product cost",
+     "Sellerise, plus the client's cost sheet"),
+    ("Subscribe & Save", "Subscriptions, S&S units and revenue by product, and the last six months",
+     "Sellerise"),
+    ("Sales by ASIN", "Sales and traffic for each product", "SP-API Business Reports"),
+    ("Daily Trend", "Sales and traffic day by day", "SP-API Business Reports"),
+    ("Advertising", "Ads by campaign, by product and by search term", "AdLabs"),
+    ("Inventory", "Stock on hand, days of cover and restock status", "SP-API FBA inventory"),
+    ("Profit & Payout", "What Amazon paid out and the profit after product cost",
+     "Product P&L and Sellerise"),
+    ("Action Log", "Work done this month and the plan for next month",
+     "Agency notes; the plan is drafted from the data"),
 ]
 _GLOSSARY = [
-    ("Ordered Sales", "Value of all orders placed in the month (before fees and returns)", "Going up"),
-    ("Sessions", "Number of visits to the product pages", "Going up"),
-    ("Conversion Rate", "Orders ÷ Sessions – how many visitors buy", "Going up (8–12% is healthy here)"),
-    ("Buy Box %", "Share of page views where our offer was the default 'Add to Cart'", "Above 90%"),
-    ("Avg Selling Price (ASP)", "Sales ÷ Units", "Stable or rising"),
-    ("ACoS", "Ad Spend ÷ Ad Sales – cost of ads for each {sym} of ad sales", "Lower (under 25%)"),
-    ("TACoS", "Ad Spend ÷ Total Sales – how dependent the business is on ads", "Lower / stable"),
-    ("ROAS", "Ad Sales ÷ Ad Spend – return per {sym}1 spent on ads", "Higher (above 4x)"),
-    ("Organic Sales %", "Share of sales that did not come directly from ads", "Higher"),
-    ("Subscribe & Save (S&S)", "Amazon programme where buyers subscribe to receive a product regularly at "
-                               "a discount", "More subscribers"),
-    ("Active Subscriptions", "Number of live S&S subscriptions at month end", "Growing"),
-    ("Cancellation Rate", "Cancelled ÷ (Start + New) subscriptions", "Under 10%"),
-    ("Seller Discount %", "S&S discount funded by the seller (Amazon may add extra)",
-     "Balance growth vs margin"),
-    ("Days of Cover", "(Available + Inbound stock) ÷ Avg daily sales", "Above restock threshold, below 120"),
-    ("Return Rate", "Units returned ÷ Units sold", "Under 5%"),
-    ("Referral Fee", "Amazon's commission on each sale (% by category)", "–"),
-    ("FBA Fee", "Amazon's pick, pack and delivery fee per unit", "–"),
-    ("COGS", "Cost of goods – what the client pays to make / buy each unit", "–"),
-    ("Net Amazon Payout", "What Amazon pays out after all fees, refunds and ads", "Going up"),
-    ("Net Profit / Margin", "Payout minus product cost; margin = profit ÷ sales", "Going up"),
+    ("Ordered sales", "Value of everything ordered in the month, before fees and refunds",
+     "Rising"),
+    ("Sessions", "Visits to the product pages", "Rising"),
+    ("Conversion", "Orders divided by sessions: the share of visitors who buy", "Rising"),
+    ("Buy Box", "Share of page views where our offer was the default 'Add to Cart'",
+     "Above 90%"),
+    ("Average price", "Sales divided by units", "Steady or rising"),
+    ("ACoS", "Ad spend divided by ad sales: what each {sym} of ad sales cost", "Under 25%"),
+    ("TACoS", "Ad spend divided by all sales: how much the business leans on ads",
+     "Low and steady"),
+    ("ROAS", "Ad sales divided by ad spend: sales for each {sym}1 spent", "Above 4x"),
+    ("Organic share", "Share of sales that did not come straight from an ad", "Rising"),
+    ("Subscribe & Save", "Amazon programme where buyers get a product on a schedule at a "
+                         "discount", "More subscribers"),
+    ("Active subscriptions", "Live S&S subscriptions at month end", "Growing"),
+    ("Cancellation rate", "Cancelled divided by start of month plus new", "Under 10%"),
+    ("Seller discount", "S&S discount the seller funds; Amazon may add more",
+     "Weighed against margin"),
+    ("Days of cover", "Stock on hand plus inbound, divided by average daily sales",
+     "Above the restock line, under 120"),
+    ("Return rate", "Units returned divided by units sold", "Under 5%"),
+    ("Referral fee", "Amazon's commission on each sale, set by category", ""),
+    ("FBA fee", "Amazon's fee to pick, pack and deliver each unit", ""),
+    ("COGS", "What each unit costs the client to make or buy", ""),
+    ("Net payout", "What Amazon pays out after fees, refunds and ads", "Rising"),
+    ("Net profit and margin", "Payout less product cost; margin is profit divided by sales",
+     "Rising"),
 ]
 
 
 def _guide(ws, sym=""):
-    _title(ws, "Guide & Glossary", 3)
-    _sub(ws, "How the workbook is organised, how to update it each month, and what the terms mean.")
-    ws.cell(row=4, column=1, value="Tabs in this report").font = F_SEC
-    _hdr(ws, 5, ["Tab", "What it shows", "Where the data comes from"])
-    for i, row in enumerate(_GUIDE_TABS):
+    _title(ws, "Notes and glossary", 3)
+    _sub(ws, "What each tab holds, where the figures come from, and what the terms mean.")
+    ws.cell(row=4, column=1, value="The tabs").font = F_SEC
+    _hdr(ws, 5, ["Tab", "What it shows", "Source"], left=3)
+    r = 6
+    for row in _GUIDE_TABS:
         for c, v in enumerate(row, start=1):
-            _put(ws, 6 + i, c, v)
-    ws.cell(row=17, column=1, value="Colour key").font = F_SEC
-    for i, (label, desc, font, fill) in enumerate((
-            ("Blue text", "Pulled automatically or typed in — can be overwritten", F_IN, None),
-            ("Black text", "Formulas – don't type over them", F_CALC, None),
-            ("Green text", "Linked from another tab", F_LINK, None),
-            ("Yellow cell", "Assumption to check or update (fee %, product cost, thresholds)",
-             F_CALC, YELLOW))):
-        _put(ws, 18 + i, 1, label, font=font, fill=fill)
-        _put(ws, 18 + i, 2, desc)
-    ws.cell(row=23, column=1, value="Monthly update steps").font = F_SEC
-    for i, step in enumerate((
-            "1. In Amazon Ops → Monthly Report, pick the account and month, then Generate.",
-            "2. Sales, traffic, ads and inventory fill automatically (SP-API + AdLabs); S&S, "
-            "fees, returns and payout come from Sellerise when it is connected.",
-            "3. Check the blue/yellow inputs: product cost (Product P&L) and any settlement "
-            "lines Sellerise could not supply (Profit & Payout).",
-            "4. Review the prior-month column on the Summary (auto-filled from last month's data).",
-            "5. Update the Action Log and the Key Highlights on the Summary tab.")):
-        ws.cell(row=24 + i, column=1, value=step).font = F_CALC
-    ws.cell(row=31, column=1, value="Glossary").font = F_SEC
-    _hdr(ws, 32, ["Term", "Meaning", "Good sign"])
-    for i, row in enumerate(_GLOSSARY):
+            _put(ws, r, c, v)
+        r += 1
+    r += 1
+    ws.cell(row=r, column=1, value="Reading the figures").font = F_SEC
+    for label, desc, font, fill in (
+            ("1,234", "Blue figures were pulled from Amazon or Sellerise, or typed in", F_IN, None),
+            ("1,234", "Black figures are calculated; edit the blue ones instead", F_CALC, None),
+            ("1,234", "Shaded cells are assumptions worth checking", F_CALC, PALE),
+            ("(1,234)", "Brackets mean a cost or a fall", F_CALC, None)):
+        r += 1
+        _put(ws, r, 1, label, font=font, fill=fill).alignment = Alignment(horizontal="right")
+        _put(ws, r, 2, desc)
+    r += 2
+    ws.cell(row=r, column=1, value="Each month").font = F_SEC
+    for step in ("1. Pick the account and month in Amazon Ops and generate the report.",
+                 "2. Sales, traffic, ads and stock come from Amazon; S&S, fees, refunds and "
+                 "payout come from Sellerise.",
+                 "3. Fill in product costs and check the shaded assumptions.",
+                 "4. Add the month's work to the Action Log and edit the notes on the Summary."):
+        r += 1
+        ws.cell(row=r, column=1, value=step).font = F_CALC
+    r += 2
+    ws.cell(row=r, column=1, value="Glossary").font = F_SEC
+    r += 1
+    _hdr(ws, r, ["Term", "Meaning", "Good sign"], left=3)
+    for row in _GLOSSARY:
+        r += 1
         for c, v in enumerate(row, start=1):
-            _put(ws, 33 + i, c, v.replace("{sym}", sym.strip() or "1 unit") if c == 2 else v)
-    _widths(ws, {"A": 24, "B": 70, "C": 40})
+            _put(ws, r, c, v.replace("{sym}", sym.strip() or "1 unit") if c == 2 else v)
+    _widths(ws, {"A": 22, "B": 74, "C": 32})
 
 
 # ================================================================== build ====
@@ -1006,8 +1093,10 @@ def build_monthly_report(data, output_path):
     M["next_label"] = f"{calendar.month_name[nm]} {ny}"
     money = _money(M["sym"])
     P = _placeholder_products(data["asins"])
+    names = short_names(P, M.get("client", "")) if data["asins"] else {}
     for p in P:     # highlights / plan use the exact rule the Inventory tab shows
         p["stock_status"] = stock_status(p, M["days"])
+        p["name"] = names.get(p["asin"], p["title"])
 
     wb = Workbook()
     wb.remove(wb.active)
@@ -1032,9 +1121,7 @@ def build_monthly_report(data, output_path):
 
     for sh in wb.worksheets:
         sh.sheet_view.showGridLines = False
-    # Fonts, fills, borders, number formats, heights, widths, tab colours, freeze panes,
-    # conditional formatting and charts all come from the reference workbook.
-    apply_reference_style(wb, {"n": len(P), "d_len": d_len, "sa_t": sa_t, "pp_t": pp_t,
+    apply_house_style(wb, {"n": len(P), "d_len": d_len, "sa_t": sa_t, "pp_t": pp_t,
                                "pl_t": pl_t, "sns_t": sns_t, "sns_rt": sns_rt,
                                "ad": (ad_a_tot, ad_p0, ad_b_tot, ad_rc, ad_terms),
                                "plan_n": plan_n}, M)

@@ -243,11 +243,11 @@ def _inventory(fba_rows, units_by_asin, restock_days=30, sku_by_asin=None):
         ads = (sold30 / 30.0) if sold30 else 0.0
         doc = ((avail + inbound) / ads) if ads else (0.0 if (avail + inbound) == 0 else 999.0)
         if avail == 0:
-            status = "OUT OF STOCK"
+            status = "Out of stock"
         elif doc < restock_days:
-            status = "RESTOCK NOW"
+            status = "Restock now"
         elif doc > 120:
-            status = "OVERSTOCK"
+            status = "Overstock"
         else:
             status = "Healthy"
         out[asin] = {"sku": sku_by_asin.get(asin) or a["sku"], "product": a["product"],
