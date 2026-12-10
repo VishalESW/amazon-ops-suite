@@ -1,0 +1,52 @@
+# YoY Amazon Sales report: data map
+
+Reference: `WHOOSH YoY AMAZON SALES Apr 30, 2025 YOY.xlsx`. Template (figures removed):
+`assets/yoy_report_template.xlsx`.
+
+## Workbook layout
+
+| Sheet | Contents |
+|---|---|
+| Amazon Total YoY | One block per marketplace (38 rows, every 39 rows): each metric by month for the last 8 years with a YoY % column, a % table (return %, fee and ad ratios), the budget table in the home currency (B–E), FX cells (C2:E3) and the seasonality table. |
+| Amazon <Market> | One sheet per marketplace with sales. Ten year blocks of 17 rows, newest first: 12 months plus a total. |
+
+The marketplaces are whichever ones in the seller account have transactions, e.g. Demister gets Amazon USA and Amazon Canada.
+
+## Market sheet columns
+
+| Col | Field | Source (Finances API, `listTransactions` 2024-06-19) | Source (Date Range CSV) |
+|---|---|---|---|
+| C | FBM Sales | `Shipment` › `Sales/ProductCharges` where the item's `fulfillmentNetwork` = MFN | `type=Order`, fulfillment = Seller, product sales |
+| D | FBA Sales | same, `fulfillmentNetwork` = AFN | `type=Order`, fulfillment = Amazon, product sales |
+| E | Other Sales | Shipping and gift-wrap credits, `Sales/Other`, FBA inventory reimbursements (net of clawbacks), positive adjustments | shipping credits + gift wrap credits + other on orders and refunds; positive adjustments |
+| F | Promos Rebates / Discounts | `Expenses/PromoRebates` (shipments) + `Refunded Expenses/PromoRebates` | promotional rebates |
+| G | Total Gross Sales | formula | formula |
+| H / I | FBM / FBA Returns | `Refund` › `Refunded Sales/ProductCharges` split by network (falls back to the order's shipment) | `type=Refund`, product sales, split by fulfillment |
+| J, K | Total Returns, Total Net Sales | formula | formula |
+| L | Referral Fees | `AmazonFees/Commission`, closing fees, digital services fee (net of refunded commission) | selling fees |
+| M | FBA Fulfillment Fees | `AmazonFees/FBAPerUnitFulfillmentFee` (+ weight/order fees), shipping and gift-wrap chargebacks | fba fees |
+| N | Advertising Costs | `ProductAdsPayment` (Amazon's ad charges, "Cost of Advertising") | `Service Fee` "Cost of Advertising" |
+| O | Storage + Inventory Fees | `ServiceFee` storage, long-term storage, inbound placement and transport, removal and disposal | `FBA Inventory Fee`, storage service fees |
+| P | COGS (xx%) | formula: (FBM+FBA sales) × (1 − % in the header). Edit the % in the header cell. | |
+| Q | Other Costs | Other service fees (subscription, coupon and deal fees, Vine), negative adjustments, `Refunded Expenses/Other` | other transaction fees, remaining service fees, negative adjustments |
+| R–AA | Totals and ratios | formulas | formulas |
+
+These are excluded: tax (marketplace facilitator), `Transfer`/disbursements, debt recovery, reserves, and the release copy of a deferred sale (`DEFERRED_TRANSACTION_ID`), which keeps sales from being counted twice. Months are taken by posted date, as in Seller Central's Date Range report.
+
+## Source limits (tested on a live account)
+
+| Source | Result |
+|---|---|
+| `GET_DATE_RANGE_FINANCIAL_TRANSACTION_DATA` via the Reports API | Refused: "report type 1202 is not allowed". It can only be requested in Seller Central. |
+| Finances API v0 and 2024-06-19 | Works, with full detail and the FBA/FBM flag, but keeps **730 days** only. |
+| Settlement reports (Reports API) | Last 90 days only. |
+| Seller Central MCP connector | LWA client authentication fails (its stored credentials are stale). |
+
+So the last 2 years come from the API, and each month is saved in `yoy_months`, so history keeps building up. Older years come from uploaded Date Range CSVs (Payments › Reports Repository › Date Range Report › Transaction).
+
+## Total sheet
+
+- The H–O month links point to each market sheet's year blocks, same as the reference.
+- Budget actuals (column D) are the sum of each marketplace's net product sales × FX to the home currency. The home currency is the account's own marketplace.
+- FX cells are pre-filled with ECB rates (frankfurter.app) and can be edited.
+- Budget figures (column C, the market table and the seasonality budget) are left as inputs.

@@ -42,6 +42,7 @@ def create_app():
     from blueprints.dashboard import bp as dashboard_bp
     from blueprints.campaign import bp as campaign_bp
     from blueprints.report import bp as report_bp
+    from blueprints.yoy import bp as yoy_bp
 
     app.register_blueprint(ngram_bp)
     app.register_blueprint(inventory_bp)
@@ -50,6 +51,7 @@ def create_app():
     app.register_blueprint(dashboard_bp)
     app.register_blueprint(campaign_bp)
     app.register_blueprint(report_bp)
+    app.register_blueprint(yoy_bp)
 
     # ---- Clerk auth: domain-restricted gate -------------------------------
     # Paths reachable without a (valid, in-domain) session.

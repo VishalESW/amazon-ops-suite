@@ -1,0 +1,465 @@
+"""Data for the YoY Amazon Sales report: settlement-style monthly totals per marketplace.
+
+Columns (same as the reference workbook's market sheets):
+    fbm_sales, fba_sales, other_sales, promos, fbm_returns, fba_returns,
+    referral_fees, fba_fees, advertising, storage_fees, other_costs
+
+Sources, by age of the month:
+  * last 2 years  -> SP-API Finances listTransactions (2024-06-19). One pass per month
+                     for the whole seller account, split by each transaction's marketplace.
+  * older         -> months already saved in the app (yoy_months table), or imported from a
+                     Seller Central "Date Range Report" transaction CSV (upload_csv).
+Amazon keeps finance transactions for 730 days and won't let the API request the Date
+Range report, so older history has to come from saved months or a CSV.
+
+Sign convention (matches the reference): sales and other income positive; promos and
+returns negative; every cost column positive (an amount that reduces the payout).
+"""
+
+import calendar
+import csv
+import io
+import re
+import time
+from datetime import date, datetime, timedelta, timezone
+
+import requests
+
+FIELDS = ["fbm_sales", "fba_sales", "other_sales", "promos", "fbm_returns", "fba_returns",
+          "referral_fees", "fba_fees", "advertising", "storage_fees", "other_costs"]
+
+# Marketplace id -> (sheet label, short code, currency)
+MARKETS = {
+    "ATVPDKIKX0DER": ("USA", "US", "USD"), "A2EUQ1WTGCTBG2": ("Canada", "CA", "CAD"),
+    "A1AM78C64UM0Y8": ("Mexico", "MX", "MXN"), "A2Q3Y263D00KWC": ("Brazil", "BR", "BRL"),
+    "A1F83G8C2ARO7P": ("UK", "UK", "GBP"), "A1PA6795UKMFR9": ("Germany", "DE", "EUR"),
+    "A13V1IB3VIYZZH": ("France", "FR", "EUR"), "APJ6JRA9NG5V4": ("Italy", "IT", "EUR"),
+    "A1RKKUPIHCS9HS": ("Spain", "ES", "EUR"), "A1805IZSGTT6HS": ("Netherlands", "NL", "EUR"),
+    "A2NODRKZP88ZB9": ("Sweden", "SE", "SEK"), "A1C3SOZRARQ6R3": ("Poland", "PL", "PLN"),
+    "AMEN7PMS3EDWL": ("Belgium", "BE", "EUR"), "A33AVAJ2PDY3EV": ("Turkey", "TR", "TRY"),
+    "A2VIGQ35RCS4UG": ("UAE", "AE", "AED"), "A21TJRUUN4KGV": ("India", "IN", "INR"),
+    "A1VC38T7YXB528": ("Japan", "JP", "JPY"), "A39IBJ37TRP1C6": ("Australia", "AU", "AUD"),
+    "A19VAU5U5O7RUS": ("Singapore", "SG", "SGD"), "A17E79C6D8DWNP": ("Saudi Arabia", "SA", "SAR"),
+}
+# Seller Central CSV "marketplace" column -> marketplace id
+_DOMAIN = {"amazon.com": "ATVPDKIKX0DER", "amazon.ca": "A2EUQ1WTGCTBG2",
+           "amazon.com.mx": "A1AM78C64UM0Y8", "amazon.com.br": "A2Q3Y263D00KWC",
+           "amazon.co.uk": "A1F83G8C2ARO7P", "amazon.de": "A1PA6795UKMFR9",
+           "amazon.fr": "A13V1IB3VIYZZH", "amazon.it": "APJ6JRA9NG5V4",
+           "amazon.es": "A1RKKUPIHCS9HS", "amazon.nl": "A1805IZSGTT6HS",
+           "amazon.se": "A2NODRKZP88ZB9", "amazon.pl": "A1C3SOZRARQ6R3",
+           "amazon.com.be": "AMEN7PMS3EDWL", "amazon.com.tr": "A33AVAJ2PDY3EV",
+           "amazon.ae": "A2VIGQ35RCS4UG", "amazon.in": "A21TJRUUN4KGV",
+           "amazon.co.jp": "A1VC38T7YXB528", "amazon.com.au": "A39IBJ37TRP1C6",
+           "amazon.sg": "A19VAU5U5O7RUS", "amazon.sa": "A17E79C6D8DWNP"}
+
+API_DAYS = 728          # Finances API retention is 730 days; keep a small margin
+_STORAGE = re.compile(r"storage|longterm|long.term|inbound|placement|removal|disposal|"
+                      r"inventory|awd|liquidat|capacity|lowinventory|low-inventory", re.I)
+# Date Range report: 'fba fees' = fulfilment fee + shipping/gift-wrap chargebacks
+_FBA_FEE = re.compile(r"^fba|fulfil|fulfill|pick|pack|weighthandling|perunit|perorder|"
+                      r"chargeback", re.I)
+_REFERRAL = re.compile(r"commission|closingfee|referral|digitalservices|"
+                       r"salestaxcollectionfee", re.I)
+# Multi-Channel Fulfillment / non-Amazon channel ids that belong to a storefront
+_ALIAS = {"A2ZV50J4W1RKNI": "ATVPDKIKX0DER", "A3H6HPSLHAK3XG": "A2EUQ1WTGCTBG2"}
+_SKIP_TYPES = {"Transfer", "Disbursement", "FundTransfer", "ReserveDebit", "ReserveCredit",
+               "FailedDisbursement", "PaymentsTransfer", "Tax", "DebtRecovery",
+               "LoanServicing", "CapacityReservationBilling"}
+
+
+def empty():
+    return {f: 0.0 for f in FIELDS}
+
+
+# ------------------------------------------------------- Finances API -------
+
+def _leaves(breakdowns, path=""):
+    for b in breakdowns or []:
+        name = b.get("breakdownType") or ""
+        p = f"{path}/{name}" if path else name
+        if b.get("breakdowns"):
+            yield from _leaves(b["breakdowns"], p)
+        else:
+            yield p, float((b.get("breakdownAmount") or {}).get("currencyAmount") or 0)
+
+
+def _related(tx, name):
+    for r in tx.get("relatedIdentifiers") or []:
+        if r.get("relatedIdentifierName") == name:
+            return r.get("relatedIdentifierValue")
+    return None
+
+
+def _network(tx, order_net):
+    """'FBA' or 'FBM' for a transaction: item ProductContext, else the order seen
+    shipping earlier, else None (caller decides)."""
+    for it in tx.get("items") or []:
+        for c in it.get("contexts") or []:
+            n = (c.get("fulfillmentNetwork") or "").upper()
+            if n in ("AFN", "MFN"):
+                return "FBA" if n == "AFN" else "FBM"
+    for c in tx.get("contexts") or []:
+        n = (c.get("channel") or "").upper()
+        if n in ("AFN", "MFN"):
+            return "FBA" if n == "AFN" else "FBM"
+    return order_net.get(_related(tx, "ORDER_ID"))
+
+
+def classify(tx, acc, order_net, default_net="FBA"):
+    """Add one Finances transaction into acc (dict of FIELDS)."""
+    ttype = tx.get("transactionType") or ""
+    if ttype in _SKIP_TYPES or _related(tx, "DEFERRED_TRANSACTION_ID"):
+        return          # money movement, or the release copy of a deferred sale
+    total = float((tx.get("totalAmount") or {}).get("currencyAmount") or 0)
+    desc = (tx.get("description") or "")
+    net = _network(tx, order_net)
+    if ttype == "Shipment" and net:
+        oid = _related(tx, "ORDER_ID")
+        if oid:
+            order_net[oid] = net
+    net = net or default_net
+
+    if ttype == "ProductAdsPayment":
+        acc["advertising"] += -total
+        return
+    if ttype in ("ServiceFee", "FBAInventoryFee") or ttype.endswith("Fee") and ttype not in (
+            "Shipment", "Refund"):
+        key = "storage_fees" if _STORAGE.search(desc + " " + ttype) else "other_costs"
+        for path, v in _leaves(tx.get("breakdowns")):
+            if path.startswith("Tax"):
+                continue
+            k = "storage_fees" if _STORAGE.search(path) else key
+            acc[k] += -v
+        return
+    if "Reimbursement" in ttype:
+        # reimbursements and their clawbacks net into other income
+        for path, v in _leaves(tx.get("breakdowns")):
+            if not path.startswith("Tax"):
+                acc["other_sales"] += v
+        return
+    if ttype not in ("Shipment", "Refund"):
+        # adjustments, chargebacks, guarantee claims, retrocharges ...
+        for path, v in _leaves(tx.get("breakdowns")):
+            if path.split("/")[0] == "Tax":
+                continue
+            if v >= 0:
+                acc["other_sales"] += v
+            else:
+                acc["other_costs"] += -v
+        return
+
+    for path, v in _leaves(tx.get("breakdowns")):
+        parts = path.split("/")
+        top = parts[0]
+        if top.startswith("Tax") or "Tax" in parts[:2]:
+            continue
+        leaf_names = "/".join(parts[1:])
+        if top in ("Sales", "Refunded Sales"):
+            if parts[1:2] == ["ProductCharges"]:
+                if top == "Sales":
+                    acc["fba_sales" if net == "FBA" else "fbm_sales"] += v
+                else:
+                    acc["fba_returns" if net == "FBA" else "fbm_returns"] += v
+            else:                       # shipping, gift wrap, other credits
+                acc["other_sales"] += v
+        elif top in ("Expenses", "Refunded Expenses"):
+            if parts[1:2] == ["PromoRebates"] or "Promo" in leaf_names.split("/")[0]:
+                acc["promos"] += v
+            elif _REFERRAL.search(leaf_names):
+                acc["referral_fees"] += -v
+            elif _FBA_FEE.search(leaf_names.replace("AmazonFees/", "")):
+                acc["fba_fees"] += -v
+            else:
+                acc["other_costs"] += -v
+        else:
+            if v >= 0:
+                acc["other_sales"] += v
+            else:
+                acc["other_costs"] += -v
+
+
+def _month_bounds(y, m):
+    start = datetime(y, m, 1, tzinfo=timezone.utc)
+    end = datetime(y + (m == 12), (m % 12) + 1, 1, tzinfo=timezone.utc)
+    return start, end
+
+
+class _Limiter:
+    """Shared pacing for listTransactions (0.5 requests/second per seller account)."""
+
+    def __init__(self, interval=2.1):
+        import threading
+        self.interval, self.lock, self.last = interval, threading.Lock(), 0.0
+
+    def wait(self):
+        with self.lock:
+            now = time.monotonic()
+            delay = self.last + self.interval - now
+            if delay > 0:
+                time.sleep(delay)
+            self.last = time.monotonic()
+
+
+def _fetch_window(client, a, b, limiter, sink, progress=None, label=""):
+    params = {"postedAfter": a.strftime("%Y-%m-%dT%H:%M:%SZ"),
+              "postedBefore": b.strftime("%Y-%m-%dT%H:%M:%SZ")}
+    token = None
+    while True:
+        p = dict(params)
+        if token:
+            p["nextToken"] = token
+        r = None
+        for attempt in range(8):
+            limiter.wait()
+            try:
+                r = requests.get(client.endpoint + "/finances/2024-06-19/transactions",
+                                 headers=client._headers(), params=p, timeout=120)
+            except requests.RequestException:
+                time.sleep(3 + 3 * attempt)
+                continue
+            if r.status_code in (429, 500, 502, 503, 504):
+                time.sleep(3 + 3 * attempt)
+                continue
+            break
+        if r is None or r.status_code != 200:
+            raise RuntimeError(f"Finances API {label}: "
+                               f"{getattr(r, 'status_code', '?')} {getattr(r, 'text', '')[:300]}")
+        pl = r.json().get("payload") or {}
+        sink(pl.get("transactions") or [])
+        token = pl.get("nextToken")
+        if not token:
+            return
+
+
+def fetch_month(client, y, m, order_net, default_net="FBA", progress=None, workers=4):
+    """All marketplaces for one month -> ({marketplace_id: totals}, {mkt: currency}, complete).
+    The month is read as parallel date windows (Amazon serves ~500 rows per ~5 s page)."""
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+    start, end = _month_bounds(y, m)
+    cap = datetime.now(timezone.utc) - timedelta(minutes=3)
+    complete = end <= cap - timedelta(days=2)      # settled enough to keep
+    end = min(end, cap)
+    out, cur, later = {}, {}, []
+    lock = threading.Lock()
+    seen = [0]
+
+    def sink(txs):
+        with lock:
+            for tx in txs:
+                mk = ((tx.get("marketplaceDetails") or {}).get("marketplaceId")
+                      or (tx.get("sellingPartnerMetadata") or {}).get("marketplaceId"))
+                mk = _ALIAS.get(mk, mk)
+                if not mk or mk not in MARKETS:
+                    continue
+                cc = (tx.get("totalAmount") or {}).get("currencyCode")
+                if cc:
+                    cur.setdefault(mk, cc)
+                if tx.get("transactionType") == "Refund" and not _network(tx, order_net):
+                    later.append((mk, tx))         # wait until every shipment is known
+                    continue
+                classify(tx, out.setdefault(mk, empty()), order_net, default_net)
+            seen[0] += len(txs)
+            if progress:
+                progress(f"{calendar.month_name[m]} {y}: {seen[0]:,} transactions read…")
+
+    if end <= start:
+        return out, cur, complete
+    n = max(1, min(workers * 2, (end - start).days or 1))
+    step = (end - start) / n
+    windows = [(start + step * i, start + step * (i + 1) if i < n - 1 else end) for i in range(n)]
+    limiter = _Limiter()
+    with ThreadPoolExecutor(max_workers=workers) as ex:
+        futs = [ex.submit(_fetch_window, client, a, b, limiter, sink, progress,
+                          f"{y}-{m:02d}") for a, b in windows]
+        for f in futs:
+            f.result()
+    for mk, tx in later:
+        classify(tx, out.setdefault(mk, empty()), order_net, default_net)
+    return out, cur, complete
+
+
+def sync_api(account_id, client, months_back=24, progress=None, refresh_recent=2):
+    """Fill yoy_months from the Finances API for the last `months_back` months.
+    Complete months already stored are skipped; the newest `refresh_recent` are re-read."""
+    import db
+    have = db.yoy_get(account_id)
+    today = date.today()
+    oldest = today - timedelta(days=API_DAYS)
+    months = []
+    y, m = today.year, today.month
+    for _ in range(months_back + 1):
+        if date(y, m, calendar.monthrange(y, m)[1]) < oldest:
+            break
+        months.append((y, m))
+        y, m = (y - 1, 12) if m == 1 else (y, m - 1)
+    months.reverse()                               # oldest first: builds the order map
+    recent = set(months[-refresh_recent:])
+    order_net = {}
+    done_keys = {(k[1], k[2]) for k, v in have.items() if v["complete"] and v["source"] == "api"}
+    for (y, m) in months:
+        if (y, m) in done_keys and (y, m) not in recent:
+            continue
+        if progress:
+            progress(f"Reading Amazon finances for {calendar.month_name[m]} {y}…")
+        if date(y, m, 1) < oldest:                  # partial month at the 2-year edge
+            continue
+        totals, cur, complete = fetch_month(client, y, m, order_net, progress=progress)
+        for mk, data in totals.items():
+            db.yoy_put(account_id, mk, y, m, data, cur.get(mk) or MARKETS[mk][2], "api", complete)
+
+
+# ----------------------------------------------------- Seller Central CSV ---
+
+def _num(s):
+    s = (s or "").strip().replace(",", "").replace(" ", "")
+    if not s or s in ("-", "--"):
+        return 0.0
+    neg = s.startswith("(") and s.endswith(")")
+    s = re.sub(r"[^\d.\-]", "", s)
+    try:
+        v = float(s)
+    except ValueError:
+        return 0.0
+    return -v if neg else v
+
+
+_MONTHS = {m.lower(): i for i, m in enumerate(calendar.month_abbr) if m}
+_MONTHS.update({m.lower(): i for i, m in enumerate(calendar.month_name) if m})
+
+
+def _csv_date(s):
+    """'Jan 1, 2024 12:15:30 AM PST' / '1 Jan 2024 00:15:30 UTC' / '2024-01-01...' -> (y, m)."""
+    s = (s or "").strip()
+    m = re.match(r"(\d{4})-(\d{2})-(\d{2})", s)
+    if m:
+        return int(m.group(1)), int(m.group(2))
+    m = re.match(r"([A-Za-z]{3,9})\.? (\d{1,2}),? (\d{4})", s)
+    if m and m.group(1).lower() in _MONTHS:
+        return int(m.group(3)), _MONTHS[m.group(1).lower()]
+    m = re.match(r"(\d{1,2})[ .]([A-Za-z]{3,9})\.? (\d{4})", s)
+    if m and m.group(2).lower() in _MONTHS:
+        return int(m.group(3)), _MONTHS[m.group(2).lower()]
+    m = re.match(r"(\d{1,2})[/.](\d{1,2})[/.](\d{4})", s)
+    if m:
+        return int(m.group(3)), int(m.group(2)) if int(m.group(1)) > 12 else int(m.group(1))
+    return None
+
+
+def _col(header, *names):
+    for i, h in enumerate(header):
+        hl = h.strip().lower()
+        if any(hl == n or hl.startswith(n) for n in names):
+            return i
+    return None
+
+
+def parse_csv(text, default_marketplace=None):
+    """Seller Central Payments > Reports Repository > Date Range Report (Transaction)
+    CSV -> {(marketplace_id, year, month): totals}. Preamble lines are skipped."""
+    rows = list(csv.reader(io.StringIO(text.lstrip("﻿"))))
+    hi = next((i for i, r in enumerate(rows) if r and r[0].strip().lower().startswith("date")
+               and any("type" == c.strip().lower() for c in r)), None)
+    if hi is None:
+        raise ValueError("This doesn't look like a Date Range transaction report "
+                         "(no 'date/time ... type' header row).")
+    h = [c.strip().lower() for c in rows[hi]]
+    ix = {k: _col(h, *v) for k, v in {
+        "date": ("date/time", "date"), "type": ("type",), "desc": ("description",),
+        "market": ("marketplace",), "ful": ("fulfillment", "fulfilment"),
+        "product": ("product sales",), "ship": ("shipping credits", "postage credits"),
+        "gift": ("gift wrap credits", "giftwrap credits"), "promo": ("promotional rebates",),
+        "selling": ("selling fees",), "fba": ("fba fees",),
+        "other_fee": ("other transaction fees",), "other": ("other",), "total": ("total",),
+    }.items()}
+    # 'promotional rebates' must not match its tax column; 'other' must be exact
+    ix["other"] = next((i for i, c in enumerate(h) if c == "other"), None)
+    ix["promo"] = next((i for i, c in enumerate(h) if c == "promotional rebates"), ix["promo"])
+    out = {}
+    for r in rows[hi + 1:]:
+        if not r or len(r) < len(h) // 2:
+            continue
+        g = lambda k: r[ix[k]] if ix.get(k) is not None and ix[k] < len(r) else ""
+        ym = _csv_date(g("date"))
+        if not ym:
+            continue
+        dom = (g("market") or "").strip().lower()
+        mk = _DOMAIN.get(dom) or default_marketplace
+        if not mk:
+            continue
+        acc = out.setdefault((mk, ym[0], ym[1]), empty())
+        typ = (g("type") or "").strip().lower()
+        desc = (g("desc") or "").strip().lower()
+        fba = (g("ful") or "").strip().lower() in ("amazon", "amazon fulfillment", "afn")
+        product, ship, gift = _num(g("product")), _num(g("ship")), _num(g("gift"))
+        promo, selling, fbafee = _num(g("promo")), _num(g("selling")), _num(g("fba"))
+        ofee, other, total = _num(g("other_fee")), _num(g("other")), _num(g("total"))
+        if typ in ("transfer", "debt payment", "debt recovery"):
+            continue                    # money moving to the bank, not sales or costs
+        if typ == "order":
+            acc["fba_sales" if fba else "fbm_sales"] += product
+        elif typ == "refund":
+            acc["fba_returns" if fba else "fbm_returns"] += product
+        elif "advertis" in desc or "advertis" in typ:
+            acc["advertising"] += -total
+            continue
+        elif typ in ("fba inventory fee", "service fee", "fba customer return fee") or "storage" in desc:
+            key = "storage_fees" if (_STORAGE.search(desc) or typ == "fba inventory fee") \
+                else "other_costs"
+            acc[key] += -total
+            continue
+        else:
+            # adjustments, reimbursements, chargebacks, guarantee claims ...
+            if total >= 0:
+                acc["other_sales"] += total
+            else:
+                acc["other_costs"] += -total
+            continue
+        acc["other_sales"] += ship + gift + other
+        acc["promos"] += promo
+        acc["referral_fees"] += -selling
+        acc["fba_fees"] += -fbafee
+        acc["other_costs"] += -ofee
+    return out
+
+
+def import_csv(account_id, text, default_marketplace=None):
+    """Store a Date Range CSV's months (never overwrites API months, which are exact).
+    Returns [(marketplace_id, year, month)] imported."""
+    import db
+    have = db.yoy_get(account_id)
+    done = []
+    for (mk, y, m), data in sorted(parse_csv(text, default_marketplace).items()):
+        cur = have.get((mk, y, m))
+        if cur and cur["source"] == "api":
+            continue
+        db.yoy_put(account_id, mk, y, m, data, MARKETS.get(mk, ("", "", ""))[2], "csv", True)
+        done.append((mk, y, m))
+    return done
+
+
+# ------------------------------------------------------------- assemble ---
+
+def assemble(account_id, account_name, year, home_marketplace=None, progress=None,
+             client=None, years=10):
+    """-> {meta, markets: [{id, label, code, currency, years: {y: {m: totals}}}]}"""
+    import db
+    if client is not None:
+        sync_api(account_id, client, progress=progress)
+    have = db.yoy_get(account_id)
+    first_year = year - years + 1
+    by_mkt = {}
+    for (mk, y, m), row in have.items():
+        if first_year <= y <= year and mk in MARKETS:
+            by_mkt.setdefault(mk, {}).setdefault(y, {})[m] = row["data"]
+    order = list(MARKETS)
+    mkts = sorted(by_mkt, key=lambda k: (k != home_marketplace, order.index(k)))
+    markets = [{"id": mk, "label": MARKETS[mk][0], "code": MARKETS[mk][1],
+                "currency": MARKETS[mk][2], "years": by_mkt[mk]} for mk in mkts
+               if any(any(abs(v) > 0.005 for v in mo.values())
+                      for yr in by_mkt[mk].values() for mo in yr.values())]
+    base = MARKETS.get(home_marketplace, ("", "", markets[0]["currency"] if markets else "USD"))[2]
+    return {"meta": {"client": account_name, "year": year, "base_currency": base,
+                     "generated": f"{date.today().day} {date.today():%b %Y}"},
+            "markets": markets}

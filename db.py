@@ -71,6 +71,23 @@ CREATE TABLE IF NOT EXISTS sqp_cache (
     created_at     REAL NOT NULL,
     PRIMARY KEY (marketplace_id, asin, week_start)
 );
+
+-- YoY sales report: one row of settlement-style totals per (seller account,
+-- marketplace, month). Filled from the Finances API (last 2 years) or from an
+-- uploaded Seller Central Date Range transaction CSV (older years). Closed months
+-- are kept, so history builds up beyond the API's 2-year window.
+CREATE TABLE IF NOT EXISTS yoy_months (
+    account_id     TEXT NOT NULL,
+    marketplace_id TEXT NOT NULL,
+    year           INTEGER NOT NULL,
+    month          INTEGER NOT NULL,
+    data           TEXT NOT NULL,   -- JSON {field: amount}
+    currency       TEXT,
+    source         TEXT,            -- 'api' | 'csv'
+    complete       INTEGER NOT NULL DEFAULT 0,
+    updated_at     REAL NOT NULL,
+    PRIMARY KEY (account_id, marketplace_id, year, month)
+);
 """
 
 
@@ -90,6 +107,26 @@ def _conn():
         conn.commit()
     finally:
         conn.close()
+
+
+# ------------------------------------------------------------- yoy months ---
+
+def yoy_get(account_id):
+    """{(marketplace_id, year, month): {data, currency, source, complete}} for an account."""
+    with _conn() as c:
+        rows = c.execute("SELECT * FROM yoy_months WHERE account_id=?", (account_id,)).fetchall()
+    return {(r["marketplace_id"], r["year"], r["month"]): {
+        "data": json.loads(r["data"]), "currency": r["currency"], "source": r["source"],
+        "complete": bool(r["complete"])} for r in rows}
+
+
+def yoy_put(account_id, marketplace_id, year, month, data, currency, source, complete):
+    with _conn() as c:
+        c.execute(
+            "INSERT OR REPLACE INTO yoy_months (account_id, marketplace_id, year, month, data, "
+            "currency, source, complete, updated_at) VALUES (?,?,?,?,?,?,?,?,?)",
+            (account_id, marketplace_id, int(year), int(month), json.dumps(data), currency,
+             source, 1 if complete else 0, time.time()))
 
 
 # --------------------------------------------------------------- sqp cache ---
