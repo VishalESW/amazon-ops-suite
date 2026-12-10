@@ -23,7 +23,7 @@ The marketplaces are whichever ones in the seller account have transactions, e.g
 | G | Total Gross Sales | formula | formula |
 | H / I | FBM / FBA Returns | `Refund` › `Refunded Sales/ProductCharges` split by network (falls back to the order's shipment) | `type=Refund`, product sales, split by fulfillment |
 | J, K | Total Returns, Total Net Sales | formula | formula |
-| L | Referral Fees | `AmazonFees/Commission`, closing fees, digital services fee (net of refunded commission) | selling fees |
+| L | Referral Fees | `AmazonFees/Commission`, closing fees, digital services fee, net of commission refunded on returns (`Refunded Expenses/AmazonFees`) | selling fees |
 | M | FBA Fulfillment Fees | `AmazonFees/FBAPerUnitFulfillmentFee` (+ weight/order fees), shipping and gift-wrap chargebacks | fba fees |
 | N | Advertising Costs | `ProductAdsPayment` (Amazon's ad charges, "Cost of Advertising") | `Service Fee` "Cost of Advertising" |
 | O | Storage + Inventory Fees | `ServiceFee` storage, long-term storage, inbound placement and transport, removal and disposal | `FBA Inventory Fee`, storage service fees |
@@ -31,7 +31,7 @@ The marketplaces are whichever ones in the seller account have transactions, e.g
 | Q | Other Costs | Other service fees (subscription, coupon and deal fees, Vine), negative adjustments, `Refunded Expenses/Other` | other transaction fees, remaining service fees, negative adjustments |
 | R–AA | Totals and ratios | formulas | formulas |
 
-These are excluded: tax (marketplace facilitator), `Transfer`/disbursements, debt recovery, reserves, and the release copy of a deferred sale (`DEFERRED_TRANSACTION_ID`), which keeps sales from being counted twice. Months are taken by posted date, as in Seller Central's Date Range report.
+These are excluded: tax (marketplace facilitator), `Transfer`/disbursements, debt recovery, account reserves (`ReserveCredit`/`ReserveDebit`, which are funds Amazon holds back and later releases, not sales or costs), and the release copy of a deferred sale (`DEFERRED_TRANSACTION_ID`), which keeps sales from being counted twice. Months are taken by posted date, as in Seller Central's Date Range report.
 
 ## Source limits (tested on a live account)
 

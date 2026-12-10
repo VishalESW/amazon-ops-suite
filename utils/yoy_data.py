@@ -68,8 +68,23 @@ _SKIP_TYPES = {"Transfer", "Disbursement", "FundTransfer", "ReserveDebit", "Rese
                "LoanServicing", "CapacityReservationBilling"}
 
 
+# Bump when classification changes: months saved with an older version are re-read.
+CLASSIFIER_VERSION = 3
+# Breakdown leaves that only move money (reserve held/released, payouts, debt repayment)
+_MONEY_MOVE = re.compile(r"reserve|fundtransfer|disbursement|debtpayment|debtrecovery|"
+                         r"failedtransfer|paymentstransfer", re.I)
+
+
 def empty():
     return {f: 0.0 for f in FIELDS}
+
+
+def _leaves_pl(breakdowns):
+    """Leaves that affect profit: no tax, no money movement."""
+    for path, v in _leaves(breakdowns):
+        if path.split("/")[0].startswith("Tax") or _MONEY_MOVE.search(path):
+            continue
+        yield path, v
 
 
 # ------------------------------------------------------- Finances API -------
@@ -109,7 +124,8 @@ def _network(tx, order_net):
 def classify(tx, acc, order_net, default_net="FBA"):
     """Add one Finances transaction into acc (dict of FIELDS)."""
     ttype = tx.get("transactionType") or ""
-    if ttype in _SKIP_TYPES or _related(tx, "DEFERRED_TRANSACTION_ID"):
+    if (ttype in _SKIP_TYPES or _related(tx, "DEFERRED_TRANSACTION_ID")
+            or _MONEY_MOVE.search(tx.get("description") or "")):
         return          # money movement, or the release copy of a deferred sale
     total = float((tx.get("totalAmount") or {}).get("currencyAmount") or 0)
     desc = (tx.get("description") or "")
@@ -126,7 +142,7 @@ def classify(tx, acc, order_net, default_net="FBA"):
     if ttype in ("ServiceFee", "FBAInventoryFee") or ttype.endswith("Fee") and ttype not in (
             "Shipment", "Refund"):
         key = "storage_fees" if _STORAGE.search(desc + " " + ttype) else "other_costs"
-        for path, v in _leaves(tx.get("breakdowns")):
+        for path, v in _leaves_pl(tx.get("breakdowns")):
             if path.startswith("Tax"):
                 continue
             k = "storage_fees" if _STORAGE.search(path) else key
@@ -134,13 +150,13 @@ def classify(tx, acc, order_net, default_net="FBA"):
         return
     if "Reimbursement" in ttype:
         # reimbursements and their clawbacks net into other income
-        for path, v in _leaves(tx.get("breakdowns")):
+        for path, v in _leaves_pl(tx.get("breakdowns")):
             if not path.startswith("Tax"):
                 acc["other_sales"] += v
         return
     if ttype not in ("Shipment", "Refund"):
         # adjustments, chargebacks, guarantee claims, retrocharges ...
-        for path, v in _leaves(tx.get("breakdowns")):
+        for path, v in _leaves_pl(tx.get("breakdowns")):
             if path.split("/")[0] == "Tax":
                 continue
             if v >= 0:
@@ -149,7 +165,7 @@ def classify(tx, acc, order_net, default_net="FBA"):
                 acc["other_costs"] += -v
         return
 
-    for path, v in _leaves(tx.get("breakdowns")):
+    for path, v in _leaves_pl(tx.get("breakdowns")):
         parts = path.split("/")
         top = parts[0]
         if top.startswith("Tax") or "Tax" in parts[:2]:
@@ -166,7 +182,8 @@ def classify(tx, acc, order_net, default_net="FBA"):
         elif top in ("Expenses", "Refunded Expenses"):
             if parts[1:2] == ["PromoRebates"] or "Promo" in leaf_names.split("/")[0]:
                 acc["promos"] += v
-            elif _REFERRAL.search(leaf_names):
+            elif _REFERRAL.search(leaf_names) or leaf_names == "AmazonFees":
+                # bare AmazonFees on a refund = commission refunded less the refund fee
                 acc["referral_fees"] += -v
             elif _FBA_FEE.search(leaf_names.replace("AmazonFees/", "")):
                 acc["fba_fees"] += -v
@@ -297,7 +314,8 @@ def sync_api(account_id, client, months_back=24, progress=None, refresh_recent=2
     months.reverse()                               # oldest first: builds the order map
     recent = set(months[-refresh_recent:])
     order_net = {}
-    done_keys = {(k[1], k[2]) for k, v in have.items() if v["complete"] and v["source"] == "api"}
+    done_keys = {(k[1], k[2]) for k, v in have.items() if v["complete"] and v["source"] == "api"
+                 and v["data"].get("_v") == CLASSIFIER_VERSION}
     for (y, m) in months:
         if (y, m) in done_keys and (y, m) not in recent:
             continue
@@ -307,6 +325,7 @@ def sync_api(account_id, client, months_back=24, progress=None, refresh_recent=2
             continue
         totals, cur, complete = fetch_month(client, y, m, order_net, progress=progress)
         for mk, data in totals.items():
+            data["_v"] = CLASSIFIER_VERSION
             db.yoy_put(account_id, mk, y, m, data, cur.get(mk) or MARKETS[mk][2], "api", complete)
 
 
@@ -395,7 +414,8 @@ def parse_csv(text, default_marketplace=None):
         product, ship, gift = _num(g("product")), _num(g("ship")), _num(g("gift"))
         promo, selling, fbafee = _num(g("promo")), _num(g("selling")), _num(g("fba"))
         ofee, other, total = _num(g("other_fee")), _num(g("other")), _num(g("total"))
-        if typ in ("transfer", "debt payment", "debt recovery"):
+        if typ in ("transfer", "debt payment", "debt recovery") or "reserve" in typ \
+                or "reserve" in desc:
             continue                    # money moving to the bank, not sales or costs
         if typ == "order":
             acc["fba_sales" if fba else "fbm_sales"] += product
