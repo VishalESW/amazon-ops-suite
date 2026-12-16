@@ -50,6 +50,79 @@ def coverage():
     return jsonify({"success": True, "coverage": cov})
 
 
+def _known_markets(acct):
+    """Marketplaces saved for the account (home first) -> [{id, label, currency}]."""
+    import db
+    from utils.yoy_data import MARKETS
+    ids = sorted({mk for (mk, _y, _m) in db.yoy_get(acct["id"])} & set(MARKETS),
+                 key=lambda k: (k != acct.get("marketplace_id"), list(MARKETS).index(k)))
+    return [{"id": k, "label": MARKETS[k][0], "currency": MARKETS[k][2]} for k in ids]
+
+
+@bp.route("/inputs")
+def get_inputs():
+    """Saved budget / COGS % / FX for an account, plus what the form needs."""
+    from utils.yoy_data import get_inputs as load, MARKETS
+    acct = _account(request.args.get("account_id"))
+    if not acct:
+        return jsonify({"success": False, "error": "Pick a seller account."}), 400
+    markets = _known_markets(acct)
+    base = MARKETS.get(acct.get("marketplace_id"), ("", "", markets[0]["currency"] if markets
+                                                    else "USD"))[2]
+    foreign = sorted({m["currency"] for m in markets if m["currency"] != base})
+    return jsonify({"success": True, "inputs": load(acct["id"]), "markets": markets,
+                    "base_currency": base, "foreign_currencies": foreign})
+
+
+@bp.route("/inputs", methods=["POST"])
+def save_inputs():
+    from utils.yoy_data import save_inputs as save
+    body = request.get_json(silent=True) or {}
+    acct = _account(body.get("account_id"))
+    if not acct:
+        return jsonify({"success": False, "error": "Pick a seller account."}), 400
+    try:
+        year = int(body.get("year"))
+    except (TypeError, ValueError):
+        return jsonify({"success": False, "error": "Year must be a number."}), 400
+    saved = save(acct["id"], year=year, monthly=body.get("monthly"),
+                 markets=body.get("markets"), cogs_pct=body.get("cogs_pct"), fx=body.get("fx"))
+    return jsonify({"success": True, "inputs": saved})
+
+
+@bp.route("/inputs/from-report", methods=["POST"])
+def inputs_from_report():
+    """Pull budget / COGS % / FX back out of a downloaded report the user edited."""
+    import tempfile
+    from utils.yoy_data import inputs_from_workbook, save_inputs as save
+    acct = _account(request.form.get("account_id"))
+    f = request.files.get("file")
+    if not acct or not f:
+        return jsonify({"success": False, "error": "Pick an account and a report file."}), 400
+    with tempfile.NamedTemporaryFile(suffix=".xlsx", delete=False) as tmp:
+        f.save(tmp.name)
+        path = tmp.name
+    try:
+        got = inputs_from_workbook(path)
+    except Exception as e:  # noqa: BLE001 — bad / foreign file
+        return jsonify({"success": False, "error": f"Couldn't read that file: {e}"}), 400
+    finally:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+    year = got["year"] or int(request.form.get("year") or date.today().year)
+    has_budget = any(v is not None for v in got["monthly"]) or got["markets"]
+    saved = save(acct["id"], year=year if has_budget else None,
+                 monthly=got["monthly"] if has_budget else None,
+                 markets=got["markets"] if has_budget else None,
+                 cogs_pct=got["cogs_pct"] or None, fx=got["fx"] or None)
+    return jsonify({"success": True, "year": year, "inputs": saved,
+                    "found": {"monthly": sum(v is not None for v in got["monthly"]),
+                              "markets": len(got["markets"]), "cogs": len(got["cogs_pct"]),
+                              "fx": len(got["fx"])}})
+
+
 @bp.route("/import", methods=["POST"])
 def import_csv():
     from utils.yoy_data import import_csv as do_import, MARKETS

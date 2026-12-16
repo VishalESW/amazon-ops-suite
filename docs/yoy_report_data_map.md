@@ -50,3 +50,18 @@ So the last 2 years come from the API, and each month is saved in `yoy_months`, 
 - Budget actuals (column D) are the sum of each marketplace's net product sales × FX to the home currency. The home currency is the account's own marketplace.
 - FX cells are pre-filled with ECB rates (frankfurter.app) and can be edited.
 - Budget figures (column C, the market table and the seasonality budget) are left as inputs.
+
+## Month cut-off
+
+Transactions are counted in the month of their posted date in the marketplace's own time zone. North America (US, CA, MX) uses Pacific time, the same as Seller Central's reports. Without this, sales from the last hours of each month land in the wrong month.
+
+## Saved inputs (budget, COGS %, FX)
+
+These are stored per account in the app (`settings` scope `yoy:<account_id>`) and written into every new download. They are entered on the YoY page, or loaded from an edited report via "Load from report".
+
+- **Budget** for the report year:
+  - Monthly budget goes in Amazon Total YoY C6:C17 (actuals in D are that year's net product sales × FX).
+  - The yearly budget per marketplace goes in the table under "Budget YYYY".
+  - The seasonality table takes its yearly total and monthly split from the monthly budget.
+- **COGS %**: the "COGS (nn%)" header on each marketplace sheet. COGS = (FBA+FBM sales) × (1 − nn%).
+- **FX**: a saved rate wins; a blank rate means today's ECB rate.

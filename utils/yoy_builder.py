@@ -114,7 +114,7 @@ def _set_money_format(ws, r1, r2, currency):
 
 # ------------------------------------------------------------ market sheets ---
 
-def _market_sheet(wb, proto, mk, year, idx):
+def _market_sheet(wb, proto, mk, year, idx, cogs_pct=None):
     ws = wb.copy_worksheet(proto)
     ws.title = f"__mkt{idx}"                     # renamed once the template sheets are gone
     ws.sheet_properties.tabColor = copy(proto.sheet_properties.tabColor)
@@ -124,11 +124,16 @@ def _market_sheet(wb, proto, mk, year, idx):
         y = year - k
         ws.cell(row=r0, column=3).value = f"{y} {mk['label'].upper()}"
         hdr = r0 + 2
+        if cogs_pct is not None:
+            pct = f"{cogs_pct:g}"
+            ws.cell(row=hdr, column=16).value = f"COGS ({pct}%)"
         for i in range(12):
             r = r0 + 3 + i
             # COGS reads the % in its own block's header
-            ws.cell(row=r, column=16).value = (f'=SUM(C{r}:D{r})*(1-MID(P${hdr},'
-                                               f'FIND("(",P${hdr})+1,3))')
+            # COGS = sales x (1 - the % in the header); reads any "nn" or "nn.n" before "%"
+            ws.cell(row=r, column=16).value = (
+                f'=SUM(C{r}:D{r})*(1-MID(P${hdr},FIND("(",P${hdr})+1,'
+                f'FIND("%",P${hdr})-FIND("(",P${hdr})-1)/100)')
             data = (mk["years"].get(y) or {}).get(i + 1)
             for col, field in INPUT_COLS.items():
                 cell = ws[f"{col}{r}"]
@@ -143,7 +148,7 @@ def _market_sheet(wb, proto, mk, year, idx):
 
 # --------------------------------------------------------------- total sheet ---
 
-def _total_sheet(wb, tpl, markets, year, base, fx_cells, fx_rates):
+def _total_sheet(wb, tpl, markets, year, base, fx_cells, fx_rates, budget=None):
     ws = wb.create_sheet("tmp_total", 0)
     max_col = tpl.max_column
     for key, dim in tpl.column_dimensions.items():
@@ -188,17 +193,21 @@ def _total_sheet(wb, tpl, markets, year, base, fx_cells, fx_rates):
         ws[f"{col}3"] = fx_rates.get(cur)         # ECB rate today; editable
         ws[f"{col}3"]._style = copy(tpl["C3"]._style)
         ws[f"{col}2"]._style = copy(tpl["C2"]._style)
+    budget = budget or {}
+    monthly = (budget.get("monthly") or []) + [None] * 12
     ws["C4"] = f"Sales Budget ({base})"
     ws["D4"] = f"Sales Actuals ({base})"
+    for col in "BCDE":                            # budget vs actual is for the report year
+        ws[f"{col}5"] = str(year)
     for i in range(12):
         r = 6 + i
         terms = []
         for k, mk in enumerate(markets):
-            ref = f"AA{starts[k] + 4 + i}"
+            ref = f"Z{starts[k] + 4 + i}"           # net product sales, report year
             col = fx_cells.get(mk["currency"])
             terms.append(f"{ref}*{col}$3" if col else ref)
         ws[f"D{r}"] = "=SUM(" + ",".join(terms) + ")"
-        ws[f"C{r}"] = None
+        ws[f"C{r}"] = monthly[i]
     bfmt = _money_fmt(base)
     if bfmt:
         for r in range(6, 22):
@@ -209,8 +218,10 @@ def _total_sheet(wb, tpl, markets, year, base, fx_cells, fx_rates):
     ws["D23"] = base
     for r in range(24, 29):
         ws[f"C{r}"] = ws[f"D{r}"] = None
+    mkt_budget = budget.get("markets") or {}
     for k, mk in enumerate(markets[:4]):
         ws[f"C{24 + k}"] = mk["code"] if mk["code"] != "US" else "USA"
+        ws[f"D{24 + k}"] = mkt_budget.get(mk["id"])
     tot_r = 24 + min(len(markets), 4)
     ws[f"C{tot_r}"] = "Total"
     ws[f"D{tot_r}"] = f"=SUM(D24:D{tot_r - 1})"
@@ -254,10 +265,12 @@ def _total_sheet(wb, tpl, markets, year, base, fx_cells, fx_rates):
             v = ws.cell(row=r, column=c).value
             if isinstance(v, str) and v.startswith("=") and "IFERROR" not in v:
                 ws.cell(row=r, column=c).value = f'=IFERROR({v[1:]},"")'
-    for r in (149 + d,):
-        ws.cell(row=r, column=5).value = None     # budget total: user input
-    for r in range(151 + d, 163 + d):
-        ws.cell(row=r, column=5).value = None     # monthly budget split: user input
+    # seasonality budget: yearly total = the monthly budget (or the market table), split
+    # by the monthly budget's own shape
+    ws.cell(row=149 + d, column=5).value = (f"=IF(SUM($C$6:$C$17)>0,SUM($C$6:$C$17),"
+                                            f"D{tot_r})")
+    for i in range(12):
+        ws.cell(row=151 + d + i, column=5).value = (f'=IFERROR(C{6 + i}/SUM($C$6:$C$17),"")')
     return ws
 
 
@@ -292,9 +305,14 @@ def build_yoy_report(data, output_path):
             foreign.append(m["currency"])
     fx_cells = {cur: col for cur, col in zip(foreign, "CDE")}
 
-    sheets = [_market_sheet(wb, proto, mk, year, i) for i, mk in enumerate(markets)]
-    new_total = _total_sheet(wb, tpl, markets, year, base, fx_cells,
-                             data.get("fx") or fx_rates(base, list(fx_cells)))
+    inputs = data.get("inputs") or {}
+    cogs = inputs.get("cogs_pct") or {}
+    sheets = [_market_sheet(wb, proto, mk, year, i, cogs.get(mk["id"]))
+              for i, mk in enumerate(markets)]
+    rates = fx_rates(base, list(fx_cells))
+    rates.update({k: v for k, v in (inputs.get("fx") or {}).items() if v})   # saved wins
+    budget = (inputs.get("budget") or {}).get(str(year)) or {}
+    new_total = _total_sheet(wb, tpl, markets, year, base, fx_cells, rates, budget)
     keep = {id(ws) for ws in sheets} | {id(new_total)}
     for ws in list(wb.worksheets):                # drop the template's own sheets
         if id(ws) not in keep:

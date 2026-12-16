@@ -69,7 +69,7 @@ _SKIP_TYPES = {"Transfer", "Disbursement", "FundTransfer", "ReserveDebit", "Rese
 
 
 # Bump when classification changes: months saved with an older version are re-read.
-CLASSIFIER_VERSION = 3
+CLASSIFIER_VERSION = 4   # 4: months in the marketplace's local time
 # Breakdown leaves that only move money (reserve held/released, payouts, debt repayment)
 _MONEY_MOVE = re.compile(r"reserve|fundtransfer|disbursement|debtpayment|debtrecovery|"
                          r"failedtransfer|paymentstransfer", re.I)
@@ -196,10 +196,53 @@ def classify(tx, acc, order_net, default_net="FBA"):
                 acc["other_costs"] += -v
 
 
+# Seller Central reports each marketplace in its own time zone (all of North America in
+# Pacific time). Months are cut at local midnight so totals line up with Seller Central.
+MARKET_TZ = {
+    "ATVPDKIKX0DER": "America/Los_Angeles", "A2EUQ1WTGCTBG2": "America/Los_Angeles",
+    "A1AM78C64UM0Y8": "America/Los_Angeles", "A2Q3Y263D00KWC": "America/Sao_Paulo",
+    "A1F83G8C2ARO7P": "Europe/London", "A1PA6795UKMFR9": "Europe/Berlin",
+    "A13V1IB3VIYZZH": "Europe/Paris", "APJ6JRA9NG5V4": "Europe/Rome",
+    "A1RKKUPIHCS9HS": "Europe/Madrid", "A1805IZSGTT6HS": "Europe/Amsterdam",
+    "A2NODRKZP88ZB9": "Europe/Stockholm", "A1C3SOZRARQ6R3": "Europe/Warsaw",
+    "AMEN7PMS3EDWL": "Europe/Brussels", "A33AVAJ2PDY3EV": "Europe/Istanbul",
+    "A2VIGQ35RCS4UG": "Asia/Dubai", "A21TJRUUN4KGV": "Asia/Kolkata",
+    "A1VC38T7YXB528": "Asia/Tokyo", "A39IBJ37TRP1C6": "Australia/Sydney",
+    "A19VAU5U5O7RUS": "Asia/Singapore", "A17E79C6D8DWNP": "Asia/Riyadh",
+}
+_TZ_CACHE = {}
+
+
+def _tz(mk):
+    from zoneinfo import ZoneInfo
+    name = MARKET_TZ.get(mk, "UTC")
+    if name not in _TZ_CACHE:
+        try:
+            _TZ_CACHE[name] = ZoneInfo(name)
+        except Exception:  # noqa: BLE001 — no tz database: fall back to UTC
+            _TZ_CACHE[name] = timezone.utc
+    return _TZ_CACHE[name]
+
+
+def _local_month(tx, mk):
+    d = tx.get("postedDate") or ""
+    try:
+        t = datetime.fromisoformat(d.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if t.tzinfo is None:
+        t = t.replace(tzinfo=timezone.utc)
+    t = t.astimezone(_tz(mk))
+    return t.year, t.month
+
+
 def _month_bounds(y, m):
     start = datetime(y, m, 1, tzinfo=timezone.utc)
     end = datetime(y + (m == 12), (m % 12) + 1, 1, tzinfo=timezone.utc)
     return start, end
+
+
+_PAD = timedelta(hours=14)      # widest local offset from UTC
 
 
 class _Limiter:
@@ -256,8 +299,10 @@ def fetch_month(client, y, m, order_net, default_net="FBA", progress=None, worke
     from concurrent.futures import ThreadPoolExecutor
     start, end = _month_bounds(y, m)
     cap = datetime.now(timezone.utc) - timedelta(minutes=3)
-    complete = end <= cap - timedelta(days=2)      # settled enough to keep
-    end = min(end, cap)
+    complete = end + _PAD <= cap - timedelta(days=2)   # settled enough to keep
+    # read a little either side of the UTC month, then keep only transactions whose
+    # posted time falls in this month in their own marketplace's time zone
+    start, end = start - _PAD, min(end + _PAD, cap)
     out, cur, later = {}, {}, []
     lock = threading.Lock()
     seen = [0]
@@ -268,7 +313,7 @@ def fetch_month(client, y, m, order_net, default_net="FBA", progress=None, worke
                 mk = ((tx.get("marketplaceDetails") or {}).get("marketplaceId")
                       or (tx.get("sellingPartnerMetadata") or {}).get("marketplaceId"))
                 mk = _ALIAS.get(mk, mk)
-                if not mk or mk not in MARKETS:
+                if not mk or mk not in MARKETS or _local_month(tx, mk) != (y, m):
                     continue
                 cc = (tx.get("totalAmount") or {}).get("currencyCode")
                 if cc:
@@ -459,6 +504,87 @@ def import_csv(account_id, text, default_marketplace=None):
     return done
 
 
+# ------------------------------------------------- saved report inputs ------
+# Budget, COGS % and FX are kept per account in the app, so every new download of the
+# report carries them (the workbook is rebuilt from scratch each time).
+#   {"budget": {"2026": {"monthly": [12 x number|None], "markets": {mkt_id: number}}},
+#    "cogs_pct": {mkt_id: 84}, "fx": {"CAD": 0.7312}}
+
+def get_inputs(account_id):
+    import db
+    v = db.get_setting(f"yoy:{account_id}", "inputs", None) or {}
+    v.setdefault("budget", {})
+    v.setdefault("cogs_pct", {})
+    v.setdefault("fx", {})
+    return v
+
+
+def _clean_num(v):
+    if v in (None, ""):
+        return None
+    try:
+        return round(float(str(v).replace(",", "").strip()), 4)
+    except ValueError:
+        return None
+
+
+def save_inputs(account_id, year=None, monthly=None, markets=None, cogs_pct=None, fx=None):
+    """Merge new values into the saved inputs. None leaves a part unchanged; an empty
+    value inside a part clears that entry."""
+    import db
+    cur = get_inputs(account_id)
+    if year is not None and (monthly is not None or markets is not None):
+        b = cur["budget"].setdefault(str(int(year)), {})
+        if monthly is not None:
+            vals = [_clean_num(x) for x in list(monthly)[:12]]
+            b["monthly"] = vals + [None] * (12 - len(vals))
+        if markets is not None:
+            b["markets"] = {k: _clean_num(v) for k, v in markets.items()
+                            if _clean_num(v) is not None}
+    if cogs_pct is not None:
+        cur["cogs_pct"] = {k: _clean_num(v) for k, v in cogs_pct.items()
+                           if _clean_num(v) is not None and 0 <= _clean_num(v) <= 100}
+    if fx is not None:
+        cur["fx"] = {k.upper(): _clean_num(v) for k, v in fx.items()
+                     if _clean_num(v) not in (None, 0)}
+    db.set_setting(f"yoy:{account_id}", "inputs", cur)
+    return cur
+
+
+def inputs_from_workbook(path):
+    """Read budget / COGS % / FX typed into a previously downloaded report."""
+    from openpyxl import load_workbook
+    wb = load_workbook(path, data_only=False)
+    if "Amazon Total YoY" not in wb.sheetnames:
+        raise ValueError("Not a YoY report (no 'Amazon Total YoY' sheet).")
+    t = wb["Amazon Total YoY"]
+    m = re.search(r"(\d{4})", str(t["C23"].value or ""))
+    year = int(m.group(1)) if m else None
+    num = lambda v: v if isinstance(v, (int, float)) and not isinstance(v, bool) else None
+    monthly = [num(t[f"C{r}"].value) for r in range(6, 18)]
+    by_code = {v[1]: k for k, v in MARKETS.items()}
+    by_code["USA"] = "ATVPDKIKX0DER"
+    markets = {}
+    for r in range(24, 30):
+        code = str(t[f"C{r}"].value or "").strip().upper()
+        if code in by_code and num(t[f"D{r}"].value) is not None:
+            markets[by_code[code]] = num(t[f"D{r}"].value)
+    fx = {}
+    for col in "CDE":
+        lab = str(t[f"{col}2"].value or "")
+        mm = re.match(r"\s*([A-Z]{3})\s*->", lab)
+        if mm and num(t[f"{col}3"].value):
+            fx[mm.group(1)] = num(t[f"{col}3"].value)
+    by_label = {f"Amazon {v[0]}": k for k, v in MARKETS.items()}
+    cogs = {}
+    for ws in wb.worksheets:
+        mk = by_label.get(ws.title)
+        mm = re.search(r"\((\d+(?:\.\d+)?)\s*%\)", str(ws["P4"].value or "")) if mk else None
+        if mm:
+            cogs[mk] = float(mm.group(1))
+    return {"year": year, "monthly": monthly, "markets": markets, "fx": fx, "cogs_pct": cogs}
+
+
 # ------------------------------------------------------------- assemble ---
 
 def assemble(account_id, account_name, year, home_marketplace=None, progress=None,
@@ -480,6 +606,7 @@ def assemble(account_id, account_name, year, home_marketplace=None, progress=Non
                if any(any(abs(v) > 0.005 for v in mo.values())
                       for yr in by_mkt[mk].values() for mo in yr.values())]
     base = MARKETS.get(home_marketplace, ("", "", markets[0]["currency"] if markets else "USD"))[2]
-    return {"meta": {"client": account_name, "year": year, "base_currency": base,
+    return {"inputs": get_inputs(account_id),
+            "meta": {"client": account_name, "year": year, "base_currency": base,
                      "generated": f"{date.today().day} {date.today():%b %Y}"},
             "markets": markets}
