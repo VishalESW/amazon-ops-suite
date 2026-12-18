@@ -35,21 +35,76 @@ def block_starts(n):
     return [2] + [41 + 39 * (i - 1) for i in range(1, n)]
 
 
-class Styles:
-    """Styles lifted from the reference's market-sheet prototype."""
+_SYMS = {"USD": "$", "CAD": "$", "MXN": "$", "AUD": "$", "SGD": "$", "GBP": "£", "EUR": "€",
+         "INR": "₹", "JPY": "¥", "BRL": "R$", "AED": "AED ", "SEK": "kr ", "PLN": "zł ",
+         "TRY": "₺", "SAR": "SAR "}
 
-    def __init__(self, proto):
-        g = lambda c: copy(proto[c]._style)
-        self.title, self.group, self.head = g("C2"), g("C3"), g("C4")
-        self.label, self.money, self.pct, self.plain = g("B5"), g("D5"), g("T5"), g("B5")
-        self.t_label, self.t_money, self.t_pct = g("B17"), g("D17"), g("T17")
-        self.money_fmt = proto["D5"].number_format
+
+def money_fmt(currency, cents=False):
+    sym = _SYMS.get(currency, (currency or "") + " ")
+    n = "#,##0.00" if cents else "#,##0"
+    return f'"{sym}"{n};("{sym}"{n});"-"'
+
+
+class _S:
+    """One cell look: font, fill, border, alignment, number format."""
+
+    def __init__(self, font, fill=None, align=None, fmt=None, border=None):
+        self.font, self.fill, self.align, self.fmt, self.border = font, fill, align, fmt, border
+
+
+class Styles:
+    """Clean house style for the generated tables: dark header, thin grey grid on every
+    cell, whole-number money, plain percentages, shaded bold total row."""
+
+    def __init__(self, proto=None, currency_fmt=None):
+        from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+        fn = "Calibri"
+        thin = Side(style="thin", color="BFBFBF")
+        grid = Border(left=thin, right=thin, top=thin, bottom=thin)
+        tot_b = Border(left=thin, right=thin, top=Side(style="thin", color="1F4E79"),
+                       bottom=Side(style="medium", color="1F4E79"))
+        money = currency_fmt or '"$"#,##0;("$"#,##0);"-"'
+        self.money_fmt = money
+        hfill = PatternFill("solid", fgColor="1F4E79")
+        tfill = PatternFill("solid", fgColor="F2F2F2")
+        self.title = _S(Font(name=fn, sz=14, b=True, color="1F4E79"),
+                        align=Alignment(horizontal="left", vertical="center"))
+        self.plain = _S(Font(name=fn, sz=9, i=True, color="7F7F7F"),
+                        align=Alignment(horizontal="left", vertical="top", wrap_text=False))
+        self.head = _S(Font(name=fn, sz=10, b=True, color="FFFFFF"), hfill,
+                       Alignment(horizontal="center", vertical="center", wrap_text=True),
+                       None, grid)
+        self.label = _S(Font(name=fn, sz=10), None,
+                        Alignment(horizontal="left", vertical="center"), None, grid)
+        self.money = _S(Font(name=fn, sz=10), None,
+                        Alignment(horizontal="right", vertical="center"), money, grid)
+        self.pct = _S(Font(name=fn, sz=10), None,
+                      Alignment(horizontal="right", vertical="center"), "0.0%;-0.0%;-", grid)
+        self.t_label = _S(Font(name=fn, sz=10, b=True), tfill,
+                          Alignment(horizontal="left", vertical="center"), None, tot_b)
+        self.t_money = _S(Font(name=fn, sz=10, b=True), tfill,
+                          Alignment(horizontal="right", vertical="center"), money, tot_b)
+        self.t_pct = _S(Font(name=fn, sz=10, b=True), tfill,
+                        Alignment(horizontal="right", vertical="center"), "0.0%;-0.0%;-", tot_b)
+
+
+def _apply(c, style):
+    c.font = copy(style.font)
+    if style.fill is not None:
+        c.fill = copy(style.fill)
+    if style.align is not None:
+        c.alignment = copy(style.align)
+    if style.border is not None:
+        c.border = copy(style.border)
+    if style.fmt:
+        c.number_format = style.fmt
 
 
 def _put(ws, coord, value, style, fmt=None):
     c = ws[coord]
     c.value = value
-    c._style = copy(style)
+    _apply(c, style)
     if fmt:
         c.number_format = fmt
     return c
@@ -134,6 +189,7 @@ def sku_ad_spend(mk, year, months_only=None):
 
 
 def products_sheet(wb, st, mk, year, unit_costs):
+    st = Styles(currency_fmt=money_fmt(mk["currency"]))
     prods = mk.get("products") or {}
     this = prods.get(year) or {}
     if not this and not prods.get(year - 1):
@@ -153,7 +209,7 @@ def products_sheet(wb, st, mk, year, unit_costs):
                    f"{year - 1})", st.title)
     ws.merge_cells(start_row=2, start_column=2, end_row=2, end_column=len(PROD_HEAD) + 1)
     for c in range(3, len(PROD_HEAD) + 2):
-        ws.cell(row=2, column=c)._style = copy(st.title)
+        _apply(ws.cell(row=2, column=c), st.title)
     for i, h in enumerate(PROD_HEAD):
         _put(ws, f"{L(2 + i)}4", h, st.head)
     ws.row_dimensions[4].height = 30
@@ -174,7 +230,7 @@ def products_sheet(wb, st, mk, year, unit_costs):
         _put(ws, f"K{r}", round(a.get("referral", 0), 2), st.money)
         _put(ws, f"L{r}", round(a.get("fba", 0), 2), st.money)
         _put(ws, f"M{r}", round(ad.get(sku, 0), 2) if has_ads else None, st.money)
-        uc = _put(ws, f"N{r}", costs.get(sku), st.money)
+        uc = _put(ws, f"N{r}", costs.get(sku), st.money, money_fmt(mk["currency"], cents=True))
         f0 = uc.font
         uc.font = Font(name=f0.name, sz=f0.sz, color="FF0000FF")   # blue = input
         _put(ws, f"O{r}", f'=IF(N{r}="","",E{r}*N{r})', st.money)
@@ -191,7 +247,7 @@ def products_sheet(wb, st, mk, year, unit_costs):
     t = last + 1
     _put(ws, f"B{t}", "Total", st.t_label)
     for c in range(3, len(PROD_HEAD) + 2):
-        ws.cell(row=t, column=c)._style = copy(st.t_money)
+        _apply(ws.cell(row=t, column=c), st.t_money)
     for col in ["E", "F", "G", "H", "I", "K", "L", "M", "O", "P", "R", "S"] + \
             [L(MONTH_COL0 + m) for m in range(1, 13)]:
         ws[f"{col}{t}"] = f"=SUM({col}{first}:{col}{last})"
@@ -213,7 +269,7 @@ def products_sheet(wb, st, mk, year, unit_costs):
                       "so it can differ from Amazon's monthly ad invoice"
                       + ("" if has_ads else "; no AdLabs profile is linked, so it is blank")
                       + ". Type unit costs in the blue column; 'Load from report' saves them.")
-    ws[f"B{note}"]._style = copy(st.plain)
+    _apply(ws[f"B{note}"], st.plain)
     return ws
 
 
@@ -240,10 +296,10 @@ def summary_sheet(wb, st, markets, year, base, fx_cells, months_with_data, top_r
     _put(ws, "B2", f"AMAZON YoY SUMMARY – {year}", st.title)
     ws.merge_cells("B2:I2")
     for c in "CDEFGHI":
-        ws[f"{c}2"]._style = copy(st.title)
+        _apply(ws[f"{c}2"], st.title)
     ws["B3"] = (f"Year to date Jan–{upto} {year} against the same months of {year - 1}, all "
                 f"marketplaces in {base}. Every figure links to the Amazon Total YoY tab.")
-    ws["B3"]._style = copy(st.plain)
+    _apply(ws["B3"], st.plain)
 
     # --- KPI table ---
     head = ["", f"{year} YTD", f"{year - 1} YTD", "Change", "YoY %", "Budget YTD", "% to Budget"]
@@ -277,7 +333,7 @@ def summary_sheet(wb, st, markets, year, base, fx_cells, months_with_data, top_r
         _put(ws, f"D{r}", f_last, st.pct)
         _put(ws, f"E{r}", f'=IFERROR((C{r}-D{r})*100,"")', st.pct, '0.0" pts";-0.0" pts"')
         for c in "FGH":
-            ws[f"{c}{r}"]._style = copy(st.pct)
+            _apply(ws[f"{c}{r}"], st.pct)
         r += 1
     kpi_end = r - 1
 
@@ -319,6 +375,9 @@ def summary_sheet(wb, st, markets, year, base, fx_cells, months_with_data, top_r
         rr = sh + 1 + i
         _put(ws, f"B{rr}", MONTHS[i][:3], st.label)
         for col_letter, src in (("C", "Z"), ("D", "AA"), ("E", "CK"), ("F", "CL")):
+            if col_letter in "CE" and months_with_data and i + 1 > max(months_with_data):
+                _put(ws, f"{col_letter}{rr}", None, st.money)    # not happened yet: chart gap
+                continue
             terms = [f"{T}!{src}{starts[k] + 4 + i}{fx(k)}" for k in range(len(markets))]
             _put(ws, f"{col_letter}{rr}", "=" + "+".join(terms), st.money)
     se = sh + 12
@@ -334,6 +393,7 @@ def summary_sheet(wb, st, markets, year, base, fx_cells, months_with_data, top_r
         s.graphicalProperties.line.width = 22000
         s.smooth = False
     line.legend.position = "b"
+    line.display_blanks = "gap"
     ws.add_chart(line, f"J5")
     bar = BarChart()
     bar.type, bar.grouping = "col", "clustered"
@@ -347,6 +407,7 @@ def summary_sheet(wb, st, markets, year, base, fx_cells, months_with_data, top_r
         s.graphicalProperties.solidFill = color
         s.graphicalProperties.line.noFill = True
     bar.legend.position = "b"
+    bar.display_blanks = "gap"
     ws.add_chart(bar, f"J21")
 
     # --- top products ---
@@ -369,7 +430,7 @@ def summary_sheet(wb, st, markets, year, base, fx_cells, months_with_data, top_r
             _put(ws, f"H{rr}", f"={sheet}!{PC['contribution']}{p['row']}", st.money)
         ws[f"B{th + len(top_rows) + 1}"] = ("Top products are by net sales this year, in each "
                                             "marketplace's own currency.")
-        ws[f"B{th + len(top_rows) + 1}"]._style = copy(st.plain)
+        _apply(ws[f"B{th + len(top_rows) + 1}"], st.plain)
     for k, w in {"A": 2.5, "B": 34, "C": 15, "D": 15, "E": 13, "F": 12, "G": 15, "H": 13,
                  "I": 3}.items():
         ws.column_dimensions[k].width = w
