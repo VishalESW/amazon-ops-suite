@@ -11,6 +11,7 @@ borders, number formats, widths, merges and formulas are exactly the reference's
     seasonality table. Blocks are copied from the template and re-pointed.
 """
 
+import calendar
 import os
 import re
 from copy import copy
@@ -152,8 +153,12 @@ def _total_sheet(wb, tpl, markets, year, base, fx_cells, fx_rates, budget=None):
     ws = wb.create_sheet("tmp_total", 0)
     max_col = tpl.max_column
     for key, dim in tpl.column_dimensions.items():
-        ws.column_dimensions[key].width = dim.width
-        ws.column_dimensions[key].hidden = dim.hidden
+        lo, hi = (dim.min or 0), (dim.max or 0)
+        cols = range(lo, hi + 1) if lo and hi >= lo else [None]
+        for c in cols:
+            k = get_column_letter(c) if c else key
+            ws.column_dimensions[k].width = dim.width
+            ws.column_dimensions[k].hidden = False     # set below from the data
     ws.sheet_properties.tabColor = copy(tpl.sheet_properties.tabColor)
     ws.sheet_view.showGridLines = tpl.sheet_view.showGridLines
 
@@ -229,49 +234,133 @@ def _total_sheet(wb, tpl, markets, year, base, fx_cells, fx_rates, budget=None):
         for col in "CD":
             ws[f"{col}{r}"]._style = copy(tpl[f"{col}{24 if r < tot_r else 28}"]._style)
 
-    # --- seasonality table below the last block ---
-    tail_to = starts[-1] + TAIL_GAP - 17          # template tail starts 17 rows above 135
-    _copy_rows(tpl, ws, TAIL[0], TAIL[1], tail_to, {}, max_col)
-    d = tail_to - TAIL[0]
-    fx_row, yrs_row, m1 = 135 + d, 136 + d, 137 + d
+    # --- seasonality: gross sales by month for the last 8 years (+ budget) ---
+    from utils import yoy_extras as X
+    hs = X.Styles(currency_fmt=X.money_fmt(base))
+    r0 = starts[-1] + 38
+    year_cols = [get_column_letter(c) for c in range(8, 16)]        # H..O = year..year-7
     first_foreign = next((m for m in markets if m["currency"] in fx_cells), None)
-    for c in range(9, 16):                        # I..O
-        col = get_column_letter(c)
-        v = ws.cell(row=yrs_row, column=c).value
-        if v is not None and str(v).isdigit():
-            ws.cell(row=yrs_row, column=c).value = str(year - (2025 - int(v)))
-        ws.cell(row=fx_row, column=c).value = (f"=${fx_cells[first_foreign['currency']]}$3"
-                                               if first_foreign else None)
-        if c == 9:                                # template leaves the prior year blank
-            for r in range(fx_row, m1 + 27):
-                ws.cell(row=r, column=9)._style = copy(ws.cell(row=r, column=10)._style)
-            ws.cell(row=m1 + 12, column=9).value = f"=SUM(I{m1}:I{m1 + 11})"
-            for i in range(12):
-                ws.cell(row=m1 + 14 + i, column=9).value = f'=IFERROR(I{m1 + i}/I${m1 + 12},"")'
-            ws.cell(row=m1 + 26, column=9).value = f'=IFERROR(I{m1 + 12}/I${m1 + 12},"")'
-        for i in range(12):
+    X._put(ws, f"E{r0}", f"Seasonality – gross sales by month ({base})", hs.title)
+    ws.merge_cells(f"E{r0}:O{r0}")
+    ws.row_dimensions[r0].height = 22
+    fx_row = None
+    if first_foreign:
+        fx_row = r0 + 1
+        X._put(ws, f"G{fx_row}", f"{first_foreign['currency']} → {base}", hs.label)
+        for cl in year_cols:
+            X._put(ws, f"{cl}{fx_row}", f"=${fx_cells[first_foreign['currency']]}$3", hs.money,
+                   "0.0000")
+    hdr = r0 + 2
+    for cl, val in [("E", "Budget"), ("G", "Month")] + \
+            [(cl, year - i) for i, cl in enumerate(year_cols)]:
+        X._put(ws, f"{cl}{hdr}", val, hs.head, "0")
+    ws.row_dimensions[hdr].height = 18
+    m1 = hdr + 1
+    tot = m1 + 12
+    for i in range(12):
+        r = m1 + i
+        X._put(ws, f"G{r}", calendar.month_name[i + 1], hs.label)
+        X._put(ws, f"E{r}", f'=IF(N($C${6 + i})=0,"",$C${6 + i})', hs.money)
+        for cl in year_cols:
             terms = []
             for k, mk in enumerate(markets):
-                ref = f"{col}{starts[k] + 4 + i}"
+                ref = f"{cl}{starts[k] + 4 + i}"
                 if first_foreign and mk["currency"] == first_foreign["currency"]:
-                    terms.append(f"{ref}*{col}${fx_row}")
+                    terms.append(f"{ref}*{cl}${fx_row}")
                 elif mk["currency"] in fx_cells:
                     terms.append(f"{ref}*${fx_cells[mk['currency']]}$3")
                 else:
                     terms.append(ref)
-            ws.cell(row=m1 + i, column=c).value = "=SUM(" + ",".join(terms) + ")"
-    for r in range(m1 + 14, m1 + 27):            # shares: blank instead of #DIV/0!
-        for c in range(10, 16):
-            v = ws.cell(row=r, column=c).value
-            if isinstance(v, str) and v.startswith("=") and "IFERROR" not in v:
-                ws.cell(row=r, column=c).value = f'=IFERROR({v[1:]},"")'
-    # seasonality budget: yearly total = the monthly budget (or the market table), split
-    # by the monthly budget's own shape
-    ws.cell(row=149 + d, column=5).value = (f"=IF(SUM($C$6:$C$17)>0,SUM($C$6:$C$17),"
-                                            f"D{tot_r})")
+            X._put(ws, f"{cl}{r}", "=SUM(" + ",".join(terms) + ")", hs.money)
+    X._put(ws, f"G{tot}", "Total", hs.t_label)
+    for cl in ["E"] + year_cols:
+        X._put(ws, f"{cl}{tot}", f"=SUM({cl}{m1}:{cl}{tot - 1})", hs.t_money)
+    sh = tot + 2
+    for cl, val in [("E", "Budget"), ("G", "Share of year")] + \
+            [(cl, year - i) for i, cl in enumerate(year_cols)]:
+        X._put(ws, f"{cl}{sh}", val, hs.head, "0")
+    ws.row_dimensions[sh].height = 18
     for i in range(12):
-        ws.cell(row=151 + d + i, column=5).value = (f'=IFERROR(C{6 + i}/SUM($C$6:$C$17),"")')
+        r = sh + 1 + i
+        X._put(ws, f"G{r}", calendar.month_name[i + 1], hs.label)
+        for cl in ["E"] + year_cols:
+            X._put(ws, f"{cl}{r}", f'=IF({cl}{m1 + i}="","",IFERROR({cl}{m1 + i}/{cl}${tot},""))', hs.pct)
+    X._put(ws, f"G{sh + 13}", "Total", hs.t_label)
+    for cl in ["E"] + year_cols:
+        X._put(ws, f"{cl}{sh + 13}", f'=IFERROR({cl}{tot}/{cl}${tot},"")', hs.t_pct)
+
+    # chart: this year vs last year vs budget, beside the table
+    from openpyxl.chart import LineChart, Reference
+    ch = LineChart()
+    ch.title = f"Gross sales by month ({base})"
+    for col in (5, 8, 9):                                     # Budget, this year, last year
+        ch.add_data(Reference(ws, min_col=col, min_row=hdr, max_row=tot - 1), titles_from_data=True)
+    ch.set_categories(Reference(ws, min_col=7, min_row=m1, max_row=tot - 1))
+    for srs, color, dash in zip(ch.series, ("A6A6A6", "1F4E79", "ED7D31"), ("dash", None, None)):
+        srs.graphicalProperties.line.solidFill = color
+        srs.graphicalProperties.line.width = 22000
+        if dash:
+            srs.graphicalProperties.line.dashStyle = dash
+        srs.smooth = False
+    ch.y_axis.number_format = "#,##0"
+    ch.y_axis.majorGridlines = None
+    ch.legend.position = "b"
+    ch.display_blanks = "gap"
+    ch.height, ch.width = 8.5, 17
+    ws.add_chart(ch, f"Q{hdr}")
+    # current-year months that haven't happened: blank so the chart shows a gap
+    last = max((int(m) for mk in markets for m in (mk["years"].get(year) or {})), default=12)
+    for i in range(last, 12):
+        ws[f"H{m1 + i}"].value = None
+
+    # "Month" header over the label column of each % table
+    for st0 in starts:
+        c = ws[f"G{st0 + 22}"]
+        c.value = "Month"
+        c._style = copy(ws[f"Q{st0 + 22}"]._style)
+
+    # --- budget box (C23:D..): bordered like the tables above it ---
+    X._put(ws, "C23", f"Budget {year}", hs.head)
+    X._put(ws, "D23", base, hs.head)
+    for r in range(24, tot_r):
+        X._put(ws, f"C{r}", ws[f"C{r}"].value, hs.label)
+        X._put(ws, f"D{r}", ws[f"D{r}"].value, hs.money)
+    X._put(ws, f"C{tot_r}", "Total", hs.t_label)
+    X._put(ws, f"D{tot_r}", ws[f"D{tot_r}"].value, hs.t_money)
     return ws
+
+
+_YOY_RE = re.compile(r'^=IFERROR\((\$?[A-Z]+\d+)/(\$?[A-Z]+\d+)-1,""\)$')
+
+
+def _tidy(total, sheets, markets, year):
+    """Collapse years with no data (grouped, so '+' re-opens them) and blank YoY % for
+    months that haven't happened yet."""
+    have = {year, year - 1}
+    for mk in markets:
+        for y, months in (mk.get("years") or {}).items():
+            if any(months.values()):
+                have.add(int(y))
+    # Amazon Total YoY: 11 metric groups of 8 year columns + YoY, from H, every 9 columns
+    for g in range(11):
+        for i in range(8):
+            dim = total.column_dimensions[get_column_letter(8 + 9 * g + i)]
+            hide = (year - i) not in have
+            dim.hidden, dim.outlineLevel = hide, (1 if hide else 0)
+    total.sheet_format.outlineLevelCol = 1
+    for row in total.iter_rows():
+        for c in row:
+            m = _YOY_RE.match(c.value) if isinstance(c.value, str) else None
+            if m:
+                c.value = f'=IF(N({m.group(1)})=0,"",IFERROR({m.group(1)}/{m.group(2)}-1,""))'
+    # marketplace sheets: one 17-row block per year
+    for ws in sheets:
+        for k in range(10):
+            hide = (year - k) not in have
+            for r in range(2 + MKT_BLOCK * k, 2 + MKT_BLOCK * (k + 1)):
+                rd = ws.row_dimensions[r]
+                rd.hidden, rd.outlineLevel = hide, (1 if hide else 0)
+        ws.sheet_format.outlineLevelRow = 1
 
 
 def fx_rates(base, currencies):
@@ -316,7 +405,7 @@ def build_yoy_report(data, output_path):
 
     # additions: unit-cost COGS, product sheets, summary (styles from the reference)
     from utils import yoy_extras as X
-    st = X.Styles(proto)
+    st = X.Styles(currency_fmt=X.money_fmt(base))
     unit_costs = inputs.get("unit_costs") or {}
     prod_sheets = []
     for ws_m, mk in zip(sheets, markets):
@@ -336,6 +425,7 @@ def build_yoy_report(data, output_path):
     new_total.title = TOTAL
     for ws, mk in zip(sheets, markets):
         ws.title = f"Amazon {mk['label']}"
+    _tidy(new_total, sheets, markets, year)
     # tab order: Summary, Total YoY, market sheets, product sheets
     order = [summary, new_total] + sheets + [ps for ps, _ in prod_sheets]
     wb._sheets = order
