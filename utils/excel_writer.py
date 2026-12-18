@@ -164,7 +164,23 @@ def write_ngram_section_horizontal(ws, df: pd.DataFrame, start_row: int, start_c
     return rows_written + 3  # Include header rows
 
 
-def create_campaign_sheet(wb: Workbook, campaign_name: str, ngrams: Dict[str, pd.DataFrame]) -> None:
+def unique_sheet_titles(names) -> Dict[str, str]:
+    """campaign name -> Excel-safe sheet title, unique and <= 31 chars."""
+    used, out = {"summary"}, {}
+    for name in names:
+        base = sanitize_sheet_name(str(name)) or "Campaign"
+        title, n = base, 1
+        while title.lower() in used:
+            n += 1
+            suffix = f" ~{n}"
+            title = base[:31 - len(suffix)].rstrip() + suffix
+        used.add(title.lower())
+        out[name] = title
+    return out
+
+
+def create_campaign_sheet(wb: Workbook, campaign_name: str, ngrams: Dict[str, pd.DataFrame],
+                          title: str = None, prefill: dict = None) -> None:
     """
     Create a worksheet for a single campaign with N-gram sections side by side (horizontal layout).
     
@@ -173,8 +189,7 @@ def create_campaign_sheet(wb: Workbook, campaign_name: str, ngrams: Dict[str, pd
         campaign_name: Name of the campaign
         ngrams: Dictionary with monograms, bigrams, trigrams, search_terms DataFrames
     """
-    sheet_name = sanitize_sheet_name(campaign_name)
-    ws = wb.create_sheet(title=sheet_name)
+    ws = wb.create_sheet(title=title or sanitize_sheet_name(campaign_name))
     
     current_row = 1
     
@@ -235,7 +250,8 @@ def create_campaign_sheet(wb: Workbook, campaign_name: str, ngrams: Dict[str, pd
         # Custom handling for search terms - check all three ref columns
         search_rows = write_search_term_section_with_refs(ws, st_df, ngram_start_row, search_start_col,
                                                            SEARCH_HEADER_FILL, SEARCH_TERM_COLUMNS,
-                                                           mono_ref_col, bi_ref_col, tri_ref_col)
+                                                           mono_ref_col, bi_ref_col, tri_ref_col,
+                                                           prefill=(prefill or {}).get("terms"))
     
     # Create reference columns at the end (Monogram, Bigram, Trigram)
     # Monogram reference column (green)
@@ -265,10 +281,17 @@ def create_campaign_sheet(wb: Workbook, campaign_name: str, ngrams: Dict[str, pd
     ws.cell(row=ngram_start_row + 1, column=tri_ref_col_num, value="(Add keywords to negate)")
     ws.cell(row=ngram_start_row + 1, column=tri_ref_col_num).font = Font(italic=True, size=9, color="666666")
 
+    # Pre-negated n-grams (already live in AdLabs/Amazon for this campaign)
+    for key, col_num in (("mono", mono_ref_col_num), ("bi", bi_ref_col_num), ("tri", tri_ref_col_num)):
+        for i, kw in enumerate((prefill or {}).get(key) or []):
+            c = ws.cell(row=ngram_start_row + 2 + i, column=col_num, value=kw)
+            c.font = Font(color="808080")
+
 
 def write_search_term_section_with_refs(ws, df: pd.DataFrame, start_row: int, start_col: int,
                                          header_fill: PatternFill, columns: list,
-                                         mono_ref_col: str, bi_ref_col: str, tri_ref_col: str) -> int:
+                                         mono_ref_col: str, bi_ref_col: str, tri_ref_col: str,
+                                         prefill: dict = None) -> int:
     """
     Write search terms section.
     """
@@ -306,8 +329,11 @@ def write_search_term_section_with_refs(ws, df: pd.DataFrame, start_row: int, st
                 elif col_key in ['impressions', 'clicks', 'orders']:
                     value = int(value) if pd.notna(value) else 0
                 elif col_key == 'suggestion':
-                    # Leave NE/NP column empty (no formula)
-                    cell = ws.cell(row=current_row, column=actual_col, value='')
+                    # Empty for the user to fill, or pre-filled when already negated
+                    pre = (prefill or {}).get(str(row.get('search_term', '')).strip().lower(), '')
+                    cell = ws.cell(row=current_row, column=actual_col, value=pre)
+                    if pre:
+                        cell.font = Font(color="808080")
                     cell.border = THIN_BORDER
                     cell.alignment = Alignment(horizontal='center')
                     continue
@@ -322,7 +348,7 @@ def write_search_term_section_with_refs(ws, df: pd.DataFrame, start_row: int, st
     return rows_written + 3
 
 
-def create_summary_sheet(wb: Workbook, campaigns: Dict[str, dict]) -> None:
+def create_summary_sheet(wb: Workbook, campaigns: Dict[str, dict], titles: Dict[str, str] = None) -> None:
     """
     Create the summary sheet with list of all campaigns and their metrics.
     """
@@ -365,7 +391,7 @@ def create_summary_sheet(wb: Workbook, campaigns: Dict[str, dict]) -> None:
     
     # Write campaign rows with hyperlinks to their sheets
     for campaign_name, summary in campaigns.items():
-        sheet_name = sanitize_sheet_name(campaign_name)
+        sheet_name = (titles or {}).get(campaign_name) or sanitize_sheet_name(campaign_name)
         
         # Campaign name cell with hyperlink to the campaign sheet
         cell = ws.cell(row=current_row, column=1, value=campaign_name)
@@ -391,22 +417,36 @@ def create_summary_sheet(wb: Workbook, campaigns: Dict[str, dict]) -> None:
     ws.cell(row=current_row, column=1, value="TOTAL").font = Font(bold=True)
 
 
-def create_excel_output(processed_data: Dict[str, Dict], output_path: str) -> str:
+def create_excel_output(processed_data: Dict[str, Dict], output_path: str,
+                        prefill: Dict[str, dict] = None, meta: Dict[str, str] = None) -> str:
     """
     Create the final Excel output file with all campaigns.
+
+    prefill: {campaign: {"terms": {search term (lower): "NE"/"NP"}, "mono": [...],
+              "bi": [...], "tri": [...]}} — negatives already live, shown pre-filled.
+    meta: written to a hidden '_meta' sheet (AdLabs account, date range) so the
+          negation upload can pick the right account automatically.
     """
     wb = Workbook()
     
     campaign_summaries = {}
+    titles = unique_sheet_titles(processed_data.keys())
     
     for campaign_name, data in processed_data.items():
         ngrams = data.get('ngrams', {})
         summary = data.get('summary', {})
         
-        create_campaign_sheet(wb, campaign_name, ngrams)
+        create_campaign_sheet(wb, campaign_name, ngrams, title=titles[campaign_name],
+                              prefill=(prefill or {}).get(campaign_name))
         campaign_summaries[campaign_name] = summary
     
-    create_summary_sheet(wb, campaign_summaries)
+    create_summary_sheet(wb, campaign_summaries, titles)
+    if meta:
+        ms = wb.create_sheet("_meta")
+        for i, (k, v) in enumerate(meta.items(), start=1):
+            ms.cell(row=i, column=1, value=k)
+            ms.cell(row=i, column=2, value=str(v))
+        ms.sheet_state = "hidden"
     wb.save(output_path)
     
     return output_path
