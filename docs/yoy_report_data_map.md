@@ -81,3 +81,16 @@ These are stored per account in the app (`settings` scope `yoy:<account_id>`) an
   - Monthly series with two charts (net sales this year vs last year, total net $).
   - The top 10 products.
   - All of it is formulas over Amazon Total YoY and the Products tabs.
+
+## Ad spend per product, live view, client PDF
+
+- **Ad spend per product:** AdLabs entity `product`, by month and ASIN (`yoy_ads`).
+  - This covers Sponsored Products and Display, plus Sponsored Brands split across its ASINs.
+  - Each ASIN's spend is split across its SKUs by sales share.
+  - The AdLabs profile for each marketplace is matched by account name and country, and can be overridden in the saved inputs (`ad_profiles`).
+  - It is campaign-attributed spend, so it can differ from Amazon's monthly ad invoice (the Advertising Costs column).
+- **Live view** (`/yoy/view`):
+  - Built from saved data only (no Amazon calls), through `utils/yoy_summary.compute`. That uses the same logic as the workbook and matches its formulas.
+  - Shows headline cards, monthly net sales against last year and budget, total net $ by month, cost mix, marketplaces and top products, with account / year / marketplace filters.
+- **Client PDF** (`utils/yoy_pdf.py`, reportlab): 2 pages from the same summary.
+  - Built together with each report, and on demand from the live view.

@@ -89,6 +89,18 @@ CREATE TABLE IF NOT EXISTS yoy_months (
     PRIMARY KEY (account_id, marketplace_id, year, month)
 );
 
+-- AdLabs ad spend / ad sales per ASIN per month, for the YoY Products tabs.
+CREATE TABLE IF NOT EXISTS yoy_ads (
+    account_id     TEXT NOT NULL,
+    marketplace_id TEXT NOT NULL,
+    year           INTEGER NOT NULL,
+    month          INTEGER NOT NULL,
+    data           TEXT NOT NULL,   -- JSON {asin: {spend, sales}}
+    complete       INTEGER NOT NULL DEFAULT 0,
+    updated_at     REAL NOT NULL,
+    PRIMARY KEY (account_id, marketplace_id, year, month)
+);
+
 -- Per-SKU monthly totals for the YoY report's product sheets (same sources as
 -- yoy_months). data = JSON {sku: {asin, title, units, sales, ...}}.
 CREATE TABLE IF NOT EXISTS yoy_products (
@@ -140,6 +152,24 @@ def yoy_put(account_id, marketplace_id, year, month, data, currency, source, com
             "currency, source, complete, updated_at) VALUES (?,?,?,?,?,?,?,?,?)",
             (account_id, marketplace_id, int(year), int(month), json.dumps(data), currency,
              source, 1 if complete else 0, time.time()))
+
+
+def yoy_ads_get(account_id):
+    """{(marketplace_id, year, month): {"data": {asin: {spend, sales}}, "complete": bool}}"""
+    with _conn() as c:
+        rows = c.execute("SELECT * FROM yoy_ads WHERE account_id=?", (account_id,)).fetchall()
+    return {(r["marketplace_id"], r["year"], r["month"]): {"data": json.loads(r["data"]),
+                                                           "complete": bool(r["complete"])}
+            for r in rows}
+
+
+def yoy_ads_put(account_id, marketplace_id, year, month, data, complete):
+    with _conn() as c:
+        c.execute(
+            "INSERT OR REPLACE INTO yoy_ads (account_id, marketplace_id, year, month, data, "
+            "complete, updated_at) VALUES (?,?,?,?,?,?,?)",
+            (account_id, marketplace_id, int(year), int(month), json.dumps(data),
+             1 if complete else 0, time.time()))
 
 
 def yoy_products_get(account_id):

@@ -86,8 +86,13 @@ def unit_cost_cogs(ws_market, mk, year, unit_costs, pct, block=17):
 # --------------------------------------------------------------- products ---
 
 PROD_HEAD = ["SKU", "ASIN", "Product", "Units", "Sales", "Promos", "Returns", "Net Sales",
-             "Return %", "Referral Fees", "FBA Fees", "Unit Cost", "COGS", "Contribution",
-             "Margin %", "LY Units", "LY Net Sales", "YoY %"] + [m[:3] for m in MONTHS]
+             "Return %", "Referral Fees", "FBA Fees", "Ad Spend", "Unit Cost", "COGS",
+             "Contribution", "Margin %", "LY Units", "LY Net Sales", "YoY %"] + \
+    [m[:3] for m in MONTHS]
+# column letters of the products sheet (kept in one place for Summary / read-back)
+PC = {"units": "E", "sales": "F", "net": "I", "ads": "M", "unit_cost": "N", "cogs": "O",
+      "contribution": "P", "margin": "Q", "ly_units": "R", "ly_net": "S", "yoy": "T"}
+MONTH_COL0 = 20            # column index before January (U = 21)
 
 
 def _sum_products(months, only=None):
@@ -108,6 +113,26 @@ def _sum_products(months, only=None):
     return out
 
 
+def sku_ad_spend(mk, year, months_only=None):
+    """{sku: ad spend} for a year: each ASIN's monthly spend split over its SKUs by sales."""
+    ads = (mk.get("ads") or {}).get(year) or {}
+    prods = (mk.get("products") or {}).get(year) or {}
+    out = {}
+    for m, by_asin in ads.items():
+        if months_only is not None and int(m) not in months_only:
+            continue
+        skus = prods.get(m) or prods.get(int(m)) or prods.get(str(m)) or {}
+        for asin, a in by_asin.items():
+            owners = {s: p for s, p in skus.items() if (p.get("asin") or "").upper() == asin}
+            if not owners:
+                continue
+            tot = sum(max(p.get("sales", 0), 0) for p in owners.values())
+            for s, p in owners.items():
+                share = (max(p.get("sales", 0), 0) / tot) if tot else 1 / len(owners)
+                out[s] = out.get(s, 0) + a.get("spend", 0) * share
+    return out
+
+
 def products_sheet(wb, st, mk, year, unit_costs):
     prods = mk.get("products") or {}
     this = prods.get(year) or {}
@@ -118,6 +143,8 @@ def products_sheet(wb, st, mk, year, unit_costs):
     ly = _sum_products(prods.get(year - 1), only=months_this or None)
     skus = sorted(set(ty) | set(ly), key=lambda s: -(ty.get(s, {}).get("sales", 0)))
     costs = (unit_costs or {}).get(mk["id"]) or {}
+    ad = sku_ad_spend(mk, year)
+    has_ads = bool((mk.get("ads") or {}).get(year))
 
     ws = wb.create_sheet(f"Products {mk['label']}")
     ws.sheet_view.showGridLines = False
@@ -146,31 +173,32 @@ def products_sheet(wb, st, mk, year, unit_costs):
         _put(ws, f"J{r}", f'=IFERROR(ABS(H{r})/F{r},"")', st.pct)
         _put(ws, f"K{r}", round(a.get("referral", 0), 2), st.money)
         _put(ws, f"L{r}", round(a.get("fba", 0), 2), st.money)
-        uc = _put(ws, f"M{r}", costs.get(sku), st.money)
+        _put(ws, f"M{r}", round(ad.get(sku, 0), 2) if has_ads else None, st.money)
+        uc = _put(ws, f"N{r}", costs.get(sku), st.money)
         f0 = uc.font
         uc.font = Font(name=f0.name, sz=f0.sz, color="FF0000FF")   # blue = input
-        _put(ws, f"N{r}", f'=IF(M{r}="","",E{r}*M{r})', st.money)
-        _put(ws, f"O{r}", f'=I{r}-K{r}-L{r}-N(N{r})', st.money)
-        _put(ws, f"P{r}", f'=IFERROR(O{r}/I{r},"")', st.pct)
-        _put(ws, f"Q{r}", int(b.get("units", 0)), st.money, "#,##0")
-        _put(ws, f"R{r}", round(b.get("sales", 0) + b.get("promos", 0) + b.get("returns", 0), 2),
+        _put(ws, f"O{r}", f'=IF(N{r}="","",E{r}*N{r})', st.money)
+        _put(ws, f"P{r}", f'=I{r}-K{r}-L{r}-N(M{r})-N(O{r})', st.money)
+        _put(ws, f"Q{r}", f'=IFERROR(P{r}/I{r},"")', st.pct)
+        _put(ws, f"R{r}", int(b.get("units", 0)), st.money, "#,##0")
+        _put(ws, f"S{r}", round(b.get("sales", 0) + b.get("promos", 0) + b.get("returns", 0), 2),
              st.money)
-        _put(ws, f"S{r}", f'=IFERROR(I{r}/R{r}-1,"")', st.pct)
+        _put(ws, f"T{r}", f'=IFERROR(I{r}/S{r}-1,"")', st.pct)
         for m in range(1, 13):
             v = a.get("months", {}).get(m)
-            _put(ws, f"{L(19 + m)}{r}", round(v, 2) if v is not None else None, st.money)
+            _put(ws, f"{L(MONTH_COL0 + m)}{r}", round(v, 2) if v is not None else None, st.money)
     last = first + len(skus) - 1
     t = last + 1
     _put(ws, f"B{t}", "Total", st.t_label)
     for c in range(3, len(PROD_HEAD) + 2):
         ws.cell(row=t, column=c)._style = copy(st.t_money)
-    for col in ["E", "F", "G", "H", "I", "K", "L", "N", "O", "Q", "R"] + \
-            [L(19 + m) for m in range(1, 13)]:
+    for col in ["E", "F", "G", "H", "I", "K", "L", "M", "O", "P", "R", "S"] + \
+            [L(MONTH_COL0 + m) for m in range(1, 13)]:
         ws[f"{col}{t}"] = f"=SUM({col}{first}:{col}{last})"
-    for col in ("E", "Q"):
+    for col in ("E", "R"):
         ws[f"{col}{t}"].number_format = "#,##0"
-    for col, f in (("J", f'=IFERROR(ABS(H{t})/F{t},"")'), ("P", f'=IFERROR(O{t}/I{t},"")'),
-                   ("S", f'=IFERROR(I{t}/R{t}-1,"")')):
+    for col, f in (("J", f'=IFERROR(ABS(H{t})/F{t},"")'), ("Q", f'=IFERROR(P{t}/I{t},"")'),
+                   ("T", f'=IFERROR(I{t}/S{t}-1,"")')):
         _put(ws, f"{col}{t}", f, st.t_pct)
     widths = {"A": 2.5, "B": 22, "C": 13, "D": 44}
     for i in range(4, len(PROD_HEAD)):
@@ -180,8 +208,11 @@ def products_sheet(wb, st, mk, year, unit_costs):
     ws.freeze_panes = "E5"
     note = t + 2
     ws[f"B{note}"] = ("Net Sales = Sales + Promos + Returns. Contribution = Net Sales − Referral − "
-                      "FBA − COGS (before ads, storage and other account costs). Type unit costs "
-                      "in the blue column; the app saves them via 'Load from report'.")
+                      "FBA − Ad Spend − COGS (before storage and other account costs). Ad Spend is "
+                      "AdLabs campaign spend per ASIN (Sponsored Brands split across its ASINs), "
+                      "so it can differ from Amazon's monthly ad invoice"
+                      + ("" if has_ads else "; no AdLabs profile is linked, so it is blank")
+                      + ". Type unit costs in the blue column; 'Load from report' saves them.")
     ws[f"B{note}"]._style = copy(st.plain)
     return ws
 
@@ -331,11 +362,11 @@ def summary_sheet(wb, st, markets, year, base, fx_cells, months_with_data, top_r
             sheet = f"'Products {p['market']}'"
             _put(ws, f"B{rr}", p["name"], st.label)
             _put(ws, f"C{rr}", p["market"], st.label)
-            _put(ws, f"D{rr}", f"={sheet}!I{p['row']}", st.money)
-            _put(ws, f"E{rr}", f"={sheet}!R{p['row']}", st.money)
+            _put(ws, f"D{rr}", f"={sheet}!{PC['net']}{p['row']}", st.money)
+            _put(ws, f"E{rr}", f"={sheet}!{PC['ly_net']}{p['row']}", st.money)
             _put(ws, f"F{rr}", f'=IFERROR(D{rr}/E{rr}-1,"")', st.pct)
-            _put(ws, f"G{rr}", f"={sheet}!E{p['row']}", st.money, "#,##0")
-            _put(ws, f"H{rr}", f"={sheet}!O{p['row']}", st.money)
+            _put(ws, f"G{rr}", f"={sheet}!{PC['units']}{p['row']}", st.money, "#,##0")
+            _put(ws, f"H{rr}", f"={sheet}!{PC['contribution']}{p['row']}", st.money)
         ws[f"B{th + len(top_rows) + 1}"] = ("Top products are by net sales this year, in each "
                                             "marketplace's own currency.")
         ws[f"B{th + len(top_rows) + 1}"]._style = copy(st.plain)

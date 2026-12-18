@@ -36,6 +36,57 @@ def page():
     return render_template("yoy.html", this_year=date.today().year)
 
 
+def _summary_for(acct, year, market=None):
+    """Saved data only (no Amazon calls) -> yoy_summary.compute(...)"""
+    from utils.yoy_data import assemble
+    from utils import yoy_summary as S
+    data = assemble(acct["id"], acct.get("name") or "Account", year,
+                    home_marketplace=acct.get("marketplace_id"))
+    all_markets = [{"id": m["id"], "label": m["label"]} for m in data["markets"]]
+    if market:
+        data["markets"] = [m for m in data["markets"] if m["id"] == market]
+    out = S.compute(data, S.fx_for(data))
+    out["all_markets"] = all_markets
+    out["market"] = market or ""
+    return out
+
+
+@bp.route("/view")
+def view():
+    return render_template("yoy_view.html", this_year=date.today().year)
+
+
+@bp.route("/summary")
+def summary():
+    acct = _account(request.args.get("account_id"))
+    if not acct:
+        return jsonify({"success": False, "error": "Pick a seller account."}), 400
+    try:
+        year = int(request.args.get("year") or date.today().year)
+    except ValueError:
+        return jsonify({"success": False, "error": "Year must be a number."}), 400
+    out = _summary_for(acct, year, request.args.get("market") or None)
+    return jsonify(convert_numpy({"success": True, **out}))
+
+
+@bp.route("/pdf")
+def pdf():
+    """Client PDF summary from saved data (no Amazon calls)."""
+    from utils.yoy_pdf import build_pdf
+    acct = _account(request.args.get("account_id"))
+    if not acct:
+        return jsonify({"success": False, "error": "Pick a seller account."}), 400
+    try:
+        year = int(request.args.get("year") or date.today().year)
+    except ValueError:
+        return jsonify({"success": False, "error": "Year must be a number."}), 400
+    summ = _summary_for(acct, year, request.args.get("market") or None)
+    os.makedirs(cfg.OUTPUT_FOLDER, exist_ok=True)
+    name = _filename(acct.get("name"), year).replace(".xlsx", " - Summary.pdf")
+    build_pdf(summ, os.path.join(cfg.OUTPUT_FOLDER, name))
+    return jsonify({"success": True, "filename": name})
+
+
 @bp.route("/coverage")
 def coverage():
     import db
@@ -241,6 +292,15 @@ def generate():
         filename = _filename(acct.get("name"), year)
         os.makedirs(cfg.OUTPUT_FOLDER, exist_ok=True)
         build_yoy_report(data, os.path.join(cfg.OUTPUT_FOLDER, filename))
+        pdf_name = None
+        try:
+            from utils import yoy_summary as S
+            from utils.yoy_pdf import build_pdf
+            progress("Building the client PDF…")
+            pdf_name = filename.replace(".xlsx", " - Summary.pdf")
+            build_pdf(S.compute(data, S.fx_for(data)), os.path.join(cfg.OUTPUT_FOLDER, pdf_name))
+        except Exception:  # noqa: BLE001 — the Excel is the main deliverable
+            pdf_name = None
         summary = []
         for mk in data["markets"]:
             yrs = sorted(mk["years"])
@@ -257,7 +317,7 @@ def generate():
         if oldest > year - 9:
             warnings.append(f"Years before {oldest} are empty: Amazon's API only keeps 2 years "
                             "of finance data. Upload Seller Central Date Range CSVs to fill them.")
-        return {"filename": filename, "markets": summary, "warnings": warnings,
+        return {"filename": filename, "pdf": pdf_name, "markets": summary, "warnings": warnings,
                 "base_currency": data["meta"]["base_currency"]}
 
     return jsonify({"success": True, "job_id": jobs.start(work)})
