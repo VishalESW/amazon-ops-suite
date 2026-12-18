@@ -3,7 +3,8 @@
 {% block title %}YoY Sales{% endblock %}
 {% block content %}
 <div>
-  <h1 class="text-2xl font-bold tracking-tight">YoY Amazon Sales</h1>
+  <div class="flex flex-wrap items-center justify-between gap-3"><h1 class="text-2xl font-bold tracking-tight">YoY Amazon Sales</h1>
+  <a id="liveLink" href="/yoy/view" class="rounded-md border border-input bg-background px-3 py-1.5 text-sm font-semibold hover:bg-accent">Open live view →</a></div>
   <p class="mt-1 text-sm text-muted-foreground">Multi-year sales and P&amp;L by month, one sheet per marketplace, plus the year-over-year total. Figures come from Amazon's settlement transactions: the last 2 years are read from SP-API, older years from saved months or uploaded Seller Central Date Range reports.</p>
 </div>
 
@@ -89,7 +90,11 @@
       <p id="resName" class="text-xs text-muted-foreground"></p>
       <p id="resStats" class="mt-1 text-sm"></p>
     </div>
-    <a id="resLink" class="rounded-md bg-primary px-4 py-2 text-sm font-semibold text-primary-foreground hover:opacity-90">Download .xlsx</a>
+    <div class="flex flex-wrap gap-2">
+      <a id="resLink" class="rounded-md bg-primary px-4 py-2 text-sm font-semibold text-primary-foreground hover:opacity-90">Download .xlsx</a>
+      <a id="resPdf" class="hidden rounded-md border border-input bg-background px-4 py-2 text-sm font-semibold hover:bg-accent">Client PDF</a>
+      <a id="resLive" class="rounded-md border border-input bg-background px-4 py-2 text-sm font-semibold hover:bg-accent">Live view</a>
+    </div>
   </div>
   <ul id="resWarn" class="mt-3 list-disc pl-5 text-xs text-warning"></ul>
 </div>
@@ -151,6 +156,8 @@ async function poll(id){
       document.getElementById('resName').textContent=d.filename;
       document.getElementById('resStats').innerHTML=(d.markets||[]).map(m=>`${esc(m.market)}: ${m.months} months saved since ${m.first_year||'–'} · ${esc(m.currency)} ${Math.round(m.sales_this_year).toLocaleString()} product sales this year`).join('<br>');
       document.getElementById('resLink').href=`/download/${encodeURIComponent(d.filename)}?v=${Date.now()}`;
+      const pdfA=document.getElementById('resPdf'); if(d.pdf){ pdfA.href=`/download/${encodeURIComponent(d.pdf)}?v=${Date.now()}`; pdfA.classList.remove('hidden'); } else pdfA.classList.add('hidden');
+      document.getElementById('resLive').href=`/yoy/view?account_id=${encodeURIComponent(acct())}&year=${encodeURIComponent(document.getElementById('year').value)}`;
       document.getElementById('resWarn').innerHTML=(d.warnings||[]).map(w=>`<li>${esc(w)}</li>`).join('');
       document.getElementById('resultCard').classList.remove('hidden');
       loadCoverage(); return; }
@@ -235,6 +242,7 @@ async function uploadCosts(){
   }catch(e){ toast('Network error','error'); }
 }
 document.getElementById('account').addEventListener('change', loadCosts);
+document.getElementById('account').addEventListener('change', ()=>{ document.getElementById('liveLink').href=`/yoy/view?account_id=${encodeURIComponent(acct())}`; });
 document.getElementById('year').addEventListener('change', renderInputs);
 document.getElementById('account').addEventListener('change', loadInputs);
 loadAccounts().then(()=>{ loadInputs(); loadCosts(); });

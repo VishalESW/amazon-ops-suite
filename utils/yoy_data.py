@@ -19,6 +19,7 @@ returns negative; every cost column positive (an amount that reduces the payout)
 import calendar
 import csv
 import io
+import json
 import re
 import time
 from datetime import date, datetime, timedelta, timezone
@@ -576,6 +577,107 @@ def import_csv(account_id, text, default_marketplace=None):
     return done
 
 
+# ------------------------------------------------------ AdLabs ad spend ------
+# Ad spend / ad sales per ASIN per month from AdLabs (entity "product": Sponsored
+# Products, Display and Brands, with each SB ad's spend split across its ASINs). This is
+# the campaign-attributed spend, so it can differ from Amazon's monthly ad invoice.
+
+_CC_ALIAS = {"UK": ("UK", "GB"), "GB": ("UK", "GB")}
+
+
+def _nm(s):
+    return re.sub(r"[^a-z0-9]", "", (s or "").lower())
+
+
+def match_ad_profiles(account_name, market_ids, saved=None):
+    """{marketplace_id: {team_id, slug, name, country}} — saved choice wins, else the
+    AdLabs profile whose name matches the seller account and whose country matches."""
+    from utils import campaign_adlabs as ca
+    out = dict(saved or {})
+    need = [m for m in market_ids if m not in out]
+    if not need:
+        return out
+    try:
+        profiles = ca.list_profiles()
+    except Exception:  # noqa: BLE001 — AdLabs down: no ad data this run
+        return out
+    an = _nm(account_name)
+    for mk in need:
+        code = MARKETS.get(mk, ("", "", ""))[1]
+        codes = _CC_ALIAS.get(code, (code,))
+        cands = [p for p in profiles if (p.get("country") or "").upper() in codes]
+        best = None
+        for p in cands:
+            pn = _nm(p.get("name"))
+            score = 3 if pn == an else 2 if (an and (an in pn or pn in an)) else 0
+            if score and (best is None or score > best[0]):
+                best = (score, p)
+        if best:
+            p = best[1]
+            out[mk] = {"team_id": p.get("team_id"), "slug": p.get("slug"),
+                       "name": p.get("name"), "country": p.get("country")}
+    return out
+
+
+def sync_ads(account_id, account_name, market_ids, progress=None, months_back=24,
+             refresh_recent=2):
+    """Fill yoy_ads for each marketplace that has an AdLabs profile. Returns the profiles."""
+    import db
+    from utils import campaign_adlabs as ca
+    from utils.adlabs_client import AdLabsClient
+    inputs = get_inputs(account_id)
+    profiles = match_ad_profiles(account_name, market_ids, inputs.get("ad_profiles"))
+    if not profiles:
+        return profiles
+    have = db.yoy_ads_get(account_id)
+    client = AdLabsClient()
+    today = date.today()
+    months, y, m = [], today.year, today.month
+    for _ in range(months_back):
+        months.append((y, m))
+        y, m = (y - 1, 12) if m == 1 else (y, m - 1)
+    recent = set(months[:refresh_recent])
+    for mk, prof in profiles.items():
+        if not prof.get("slug"):
+            continue
+        try:
+            pid = ca.resolve_profile_id(prof["slug"])
+        except Exception:  # noqa: BLE001
+            continue
+        for (yy, mm) in sorted(months):
+            row = have.get((mk, yy, mm))
+            if row and row["complete"] and (yy, mm) not in recent:
+                continue
+            if progress:
+                progress(f"Ad spend per product: {MARKETS[mk][0]} "
+                         f"{calendar.month_abbr[mm]} {yy}…")
+            last = calendar.monthrange(yy, mm)[1]
+            end = min(date(yy, mm, last), today - timedelta(days=1))
+            if end < date(yy, mm, 1):
+                continue
+            f = json.dumps([{"key": "DATE", "conditions": [
+                {"operator": ">=", "values": [date(yy, mm, 1).isoformat()]},
+                {"operator": "<=", "values": [end.isoformat()]}], "logical_operator": "AND"}])
+            try:
+                text = client.get_entity_data("product", team_id=int(prof["team_id"]),
+                                              profile_id=pid, filters=f)
+                ref = client.first_reference(text)
+                rows = client.download_rows(ref) if ref else []
+            except Exception:  # noqa: BLE001 — skip a month, keep going
+                continue
+            data = {}
+            for r in rows:
+                asin = (r.get("asin") or "").upper()
+                sp, sa = float(r.get("spend") or 0), float(r.get("sales") or 0)
+                if asin and (sp or sa):
+                    d = data.setdefault(asin, {"spend": 0.0, "sales": 0.0})
+                    d["spend"] += sp
+                    d["sales"] += sa
+            complete = date(yy, mm, last) < today - timedelta(days=3)
+            db.yoy_ads_put(account_id, mk, yy, mm, data, complete)
+    return profiles
+
+
 # ------------------------------------------------- saved report inputs ------
 # Budget, COGS % and FX are kept per account in the app, so every new download of the
 # report carries them (the workbook is rebuilt from scratch each time).
@@ -589,6 +691,7 @@ def get_inputs(account_id):
     v.setdefault("cogs_pct", {})
     v.setdefault("fx", {})
     v.setdefault("unit_costs", {})
+    v.setdefault("ad_profiles", {})
     return v
 
 
@@ -622,7 +725,7 @@ def _clean_num(v):
 
 
 def save_inputs(account_id, year=None, monthly=None, markets=None, cogs_pct=None, fx=None,
-                unit_costs=None):
+                unit_costs=None, ad_profiles=None):
     """Merge new values into the saved inputs. None leaves a part unchanged; an empty
     value inside a part clears that entry."""
     import db
@@ -641,6 +744,13 @@ def save_inputs(account_id, year=None, monthly=None, markets=None, cogs_pct=None
     if fx is not None:
         cur["fx"] = {k.upper(): _clean_num(v) for k, v in fx.items()
                      if _clean_num(v) not in (None, 0)}
+    if ad_profiles is not None:             # {mkt_id: {team_id, slug, name} or None}
+        ap = cur.setdefault("ad_profiles", {})
+        for mk, prof in ad_profiles.items():
+            if prof and prof.get("slug"):
+                ap[mk] = {k: prof.get(k) for k in ("team_id", "slug", "name", "country")}
+            else:
+                ap.pop(mk, None)
     if unit_costs is not None:              # {mkt_id: {sku: cost}}; merged per marketplace
         uc = cur.setdefault("unit_costs", {})
         for mk, costs in unit_costs.items():
@@ -697,7 +807,8 @@ def inputs_from_workbook(path):
             sku = ws[f"B{r}"].value
             if sku in (None, "Total"):
                 break
-            cost = num(ws[f"M{r}"].value)
+            hdr = {str(ws.cell(4, c).value or "").strip(): c for c in range(1, ws.max_column + 1)}
+            cost = num(ws.cell(r, hdr.get("Unit Cost", 13)).value)
             if cost is not None:
                 unit_costs.setdefault(mk, {})[str(sku)] = cost
     return {"year": year, "monthly": monthly, "markets": markets, "fx": fx, "cogs_pct": cogs,
@@ -712,6 +823,11 @@ def assemble(account_id, account_name, year, home_marketplace=None, progress=Non
     import db
     if client is not None:
         sync_api(account_id, client, progress=progress)
+        try:
+            mks = sorted({mk for (mk, _y, _m) in db.yoy_get(account_id)} & set(MARKETS))
+            sync_ads(account_id, account_name, mks, progress=progress)
+        except Exception:  # noqa: BLE001 — ad spend per product is optional
+            pass
     have = db.yoy_get(account_id)
     first_year = year - years + 1
     by_mkt = {}
@@ -729,8 +845,13 @@ def assemble(account_id, account_name, year, home_marketplace=None, progress=Non
     for (mk, y, m), row in db.yoy_products_get(account_id).items():
         if y in (year, year - 1):
             prods.setdefault(mk, {}).setdefault(y, {})[m] = row["data"]
+    ads = {}
+    for (mk, y, m), row in db.yoy_ads_get(account_id).items():
+        if y in (year, year - 1):
+            ads.setdefault(mk, {}).setdefault(y, {})[m] = row["data"]
     for mkd in markets:
         mkd["products"] = prods.get(mkd["id"], {})       # {year: {month: {sku: {...}}}}
+        mkd["ads"] = ads.get(mkd["id"], {})              # {year: {month: {asin: {spend, sales}}}}
     return {"inputs": get_inputs(account_id),
             "meta": {"client": account_name, "year": year, "base_currency": base,
                      "generated": f"{date.today().day} {date.today():%b %Y}"},
