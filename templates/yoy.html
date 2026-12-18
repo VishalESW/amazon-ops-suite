@@ -53,6 +53,24 @@
 <div class="mt-4 rounded-xl border border-border bg-card shadow-soft p-5">
   <div class="flex flex-wrap items-start justify-between gap-4">
     <div class="text-sm">
+      <span class="font-semibold">Product unit costs (COGS)</span>
+      <p class="mt-1 max-w-2xl text-xs text-muted-foreground">Cost per unit for each SKU, in the marketplace's currency. With costs saved, COGS = units sold × unit cost on every sheet; SKUs without a cost use the COGS %. Upload a CSV with columns <em>sku, unit_cost</em> (optional third column: marketplace, e.g. US / CA), or type them below.</p>
+    </div>
+    <div class="flex items-center gap-2">
+      <input id="costFile" type="file" accept=".csv,text/csv" class="text-xs">
+      <button onclick="uploadCosts()" class="rounded-md border border-input bg-background px-3 py-1.5 text-sm font-semibold hover:bg-accent">Upload CSV</button>
+    </div>
+  </div>
+  <div id="costTables" class="mt-4 text-xs text-muted-foreground">Loading…</div>
+  <div class="mt-3 flex items-center gap-3">
+    <button onclick="saveCosts()" class="rounded-md bg-primary px-4 py-2 text-sm font-semibold text-primary-foreground hover:opacity-90">Save unit costs</button>
+    <span id="costNote" class="text-xs text-muted-foreground"></span>
+  </div>
+</div>
+
+<div class="mt-4 rounded-xl border border-border bg-card shadow-soft p-5">
+  <div class="flex flex-wrap items-start justify-between gap-4">
+    <div class="text-sm">
       <span class="font-semibold">Older years</span>
       <p class="mt-1 max-w-2xl text-xs text-muted-foreground">Amazon's API keeps 2 years of finance data. For earlier years, download Seller Central &rsaquo; Payments &rsaquo; Reports Repository &rsaquo; <em>Date Range Report</em> (report type <em>Transaction</em>, one or more months per file, CSV) for each marketplace and upload them here. Months already read from the API are never overwritten.</p>
     </div>
@@ -182,12 +200,43 @@ async function inputsFromReport(){
   const fd=new FormData(); fd.append('account_id',acct()); fd.append('year',document.getElementById('year').value); fd.append('file',f);
   try{ const r=await fetch('/yoy/inputs/from-report',{method:'POST',body:fd}).then(r=>r.json());
     if(!r.success) return toast(r.error||'Couldn\'t read the file','error');
-    const n=r.found; toast(`Loaded ${n.monthly} budget month(s), ${n.markets} market budget(s), ${n.cogs} COGS %, ${n.fx} FX rate(s) for ${r.year}`,'success');
+    const n=r.found; toast(`Loaded ${n.monthly} budget month(s), ${n.markets} market budget(s), ${n.cogs} COGS %, ${n.fx} FX rate(s), ${n.unit_costs||0} unit cost(s) for ${r.year}`,'success'); loadCosts();
     document.getElementById('year').value=r.year; INPUTS.inputs=r.inputs; renderInputs();
   }catch(e){ toast('Network error','error'); }
 }
+let PRODS=[];
+async function loadCosts(){
+  const el=document.getElementById('costTables'); if(!acct()){ el.textContent=''; return; }
+  try{ const r=await fetch(`/yoy/products?account_id=${encodeURIComponent(acct())}`).then(r=>r.json());
+    PRODS=r.markets||[];
+    if(!PRODS.length){ el.textContent='Generate the report once to list this account\'s SKUs.'; return; }
+    el.innerHTML=PRODS.map((m,mi)=>`<details ${mi===0?'open':''} class="mb-3"><summary class="cursor-pointer font-semibold text-foreground">${esc(m.label)} · ${m.skus.length} SKUs · ${esc(m.currency)}</summary>
+      <div class="mt-2 max-h-80 overflow-auto rounded-md border border-border"><table class="w-full text-xs"><thead class="sticky top-0 bg-card"><tr class="text-left text-muted-foreground"><th class="px-2 py-1">SKU</th><th class="px-2 py-1">Product</th><th class="px-2 py-1 text-right">Units (2y)</th><th class="px-2 py-1 w-28">Unit cost</th></tr></thead><tbody>
+      ${m.skus.map((s,si)=>`<tr class="border-t border-border"><td class="px-2 py-1 font-mono">${esc(s.sku)}</td><td class="px-2 py-1">${esc(s.title)}</td><td class="px-2 py-1 text-right">${s.units.toLocaleString()}</td><td class="px-2 py-1"><input id="uc_${mi}_${si}" inputmode="decimal" value="${s.unit_cost ?? ''}" class="w-full rounded border border-input bg-background px-2 py-1"></td></tr>`).join('')}
+      </tbody></table></div></details>`).join('');
+  }catch(e){ el.textContent=''; }
+}
+async function saveCosts(){
+  if(!acct()||!PRODS.length) return toast('Nothing to save yet','error');
+  const uc={}; PRODS.forEach((m,mi)=>{ uc[m.id]={}; m.skus.forEach((s,si)=>{ uc[m.id][s.sku]=document.getElementById(`uc_${mi}_${si}`).value.trim(); }); });
+  try{ const r=await fetch('/yoy/unit-costs',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({account_id:acct(), unit_costs:uc})}).then(r=>r.json());
+    if(!r.success) return toast(r.error||'Save failed','error');
+    document.getElementById('costNote').textContent='Saved. The next report uses these costs.'; toast('Unit costs saved','success');
+  }catch(e){ toast('Network error','error'); }
+}
+async function uploadCosts(){
+  const f=document.getElementById('costFile').files[0];
+  if(!acct()) return toast('Pick a seller account first','error');
+  if(!f) return toast('Choose a CSV file','error');
+  const fd=new FormData(); fd.append('account_id',acct()); fd.append('file',f);
+  try{ const r=await fetch('/yoy/unit-costs',{method:'POST',body:fd}).then(r=>r.json());
+    if(!r.success) return toast(r.error||'Upload failed','error');
+    toast(`Saved ${r.saved} unit cost(s)`,'success'); loadCosts();
+  }catch(e){ toast('Network error','error'); }
+}
+document.getElementById('account').addEventListener('change', loadCosts);
 document.getElementById('year').addEventListener('change', renderInputs);
 document.getElementById('account').addEventListener('change', loadInputs);
-loadAccounts().then(loadInputs);
+loadAccounts().then(()=>{ loadInputs(); loadCosts(); });
 </script>
 {% endblock %}

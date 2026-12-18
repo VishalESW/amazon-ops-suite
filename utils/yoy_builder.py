@@ -313,13 +313,32 @@ def build_yoy_report(data, output_path):
     rates.update({k: v for k, v in (inputs.get("fx") or {}).items() if v})   # saved wins
     budget = (inputs.get("budget") or {}).get(str(year)) or {}
     new_total = _total_sheet(wb, tpl, markets, year, base, fx_cells, rates, budget)
-    keep = {id(ws) for ws in sheets} | {id(new_total)}
+
+    # additions: unit-cost COGS, product sheets, summary (styles from the reference)
+    from utils import yoy_extras as X
+    st = X.Styles(proto)
+    unit_costs = inputs.get("unit_costs") or {}
+    prod_sheets = []
+    for ws_m, mk in zip(sheets, markets):
+        X.unit_cost_cogs(ws_m, mk, year, unit_costs, cogs.get(mk["id"]))
+        ps = X.products_sheet(wb, st, mk, year, unit_costs)
+        if ps is not None:
+            prod_sheets.append((ps, mk))
+    months_with_data = {int(m) for mk in markets for m in (mk["years"].get(year) or {})}
+    top = sorted((row for ps, mk in prod_sheets for row in X.product_rows(ps, mk)),
+                 key=lambda r: -r["sales"])[:10]
+    summary = X.summary_sheet(wb, st, markets, year, base, fx_cells, months_with_data, top)
+    keep = {id(ws) for ws in sheets} | {id(new_total), id(summary)} | \
+        {id(ps) for ps, _ in prod_sheets}
     for ws in list(wb.worksheets):                # drop the template's own sheets
         if id(ws) not in keep:
             wb.remove(ws)
     new_total.title = TOTAL
     for ws, mk in zip(sheets, markets):
         ws.title = f"Amazon {mk['label']}"
+    # tab order: Summary, Total YoY, market sheets, product sheets
+    order = [summary, new_total] + sheets + [ps for ps, _ in prod_sheets]
+    wb._sheets = order
     wb.active = 0
     wb.calculation.fullCalcOnLoad = True
     wb.save(output_path)

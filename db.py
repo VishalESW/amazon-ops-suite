@@ -88,6 +88,19 @@ CREATE TABLE IF NOT EXISTS yoy_months (
     updated_at     REAL NOT NULL,
     PRIMARY KEY (account_id, marketplace_id, year, month)
 );
+
+-- Per-SKU monthly totals for the YoY report's product sheets (same sources as
+-- yoy_months). data = JSON {sku: {asin, title, units, sales, ...}}.
+CREATE TABLE IF NOT EXISTS yoy_products (
+    account_id     TEXT NOT NULL,
+    marketplace_id TEXT NOT NULL,
+    year           INTEGER NOT NULL,
+    month          INTEGER NOT NULL,
+    data           TEXT NOT NULL,
+    source         TEXT,
+    updated_at     REAL NOT NULL,
+    PRIMARY KEY (account_id, marketplace_id, year, month)
+);
 """
 
 
@@ -127,6 +140,23 @@ def yoy_put(account_id, marketplace_id, year, month, data, currency, source, com
             "currency, source, complete, updated_at) VALUES (?,?,?,?,?,?,?,?,?)",
             (account_id, marketplace_id, int(year), int(month), json.dumps(data), currency,
              source, 1 if complete else 0, time.time()))
+
+
+def yoy_products_get(account_id):
+    """{(marketplace_id, year, month): {"data": {sku: {...}}, "source": str}}"""
+    with _conn() as c:
+        rows = c.execute("SELECT * FROM yoy_products WHERE account_id=?", (account_id,)).fetchall()
+    return {(r["marketplace_id"], r["year"], r["month"]): {"data": json.loads(r["data"]),
+                                                           "source": r["source"]} for r in rows}
+
+
+def yoy_products_put(account_id, marketplace_id, year, month, data, source):
+    with _conn() as c:
+        c.execute(
+            "INSERT OR REPLACE INTO yoy_products (account_id, marketplace_id, year, month, data, "
+            "source, updated_at) VALUES (?,?,?,?,?,?,?)",
+            (account_id, marketplace_id, int(year), int(month), json.dumps(data), source,
+             time.time()))
 
 
 # --------------------------------------------------------------- sqp cache ---

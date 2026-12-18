@@ -116,11 +116,68 @@ def inputs_from_report():
     saved = save(acct["id"], year=year if has_budget else None,
                  monthly=got["monthly"] if has_budget else None,
                  markets=got["markets"] if has_budget else None,
-                 cogs_pct=got["cogs_pct"] or None, fx=got["fx"] or None)
+                 cogs_pct=got["cogs_pct"] or None, fx=got["fx"] or None,
+                 unit_costs=got.get("unit_costs") or None)
     return jsonify({"success": True, "year": year, "inputs": saved,
                     "found": {"monthly": sum(v is not None for v in got["monthly"]),
                               "markets": len(got["markets"]), "cogs": len(got["cogs_pct"]),
-                              "fx": len(got["fx"])}})
+                              "fx": len(got["fx"]),
+                              "unit_costs": sum(len(v) for v in
+                                                (got.get("unit_costs") or {}).values())}})
+
+
+@bp.route("/products")
+def products():
+    """SKUs seen per marketplace (last 2 years) with their saved unit cost."""
+    import db
+    from utils.yoy_data import get_inputs as load, MARKETS
+    acct = _account(request.args.get("account_id"))
+    if not acct:
+        return jsonify({"success": False, "error": "Pick a seller account."}), 400
+    costs = load(acct["id"]).get("unit_costs") or {}
+    seen = {}
+    for (mk, _y, _m), row in db.yoy_products_get(acct["id"]).items():
+        for sku, p in row["data"].items():
+            o = seen.setdefault(mk, {}).setdefault(sku, {"sku": sku, "title": "", "units": 0,
+                                                         "sales": 0.0})
+            o["title"] = o["title"] or (p.get("title") or "")[:90]
+            o["units"] += int(p.get("units", 0))
+            o["sales"] += float(p.get("sales", 0))
+    out = []
+    for mk, skus in seen.items():
+        if mk not in MARKETS:
+            continue
+        rows = sorted(skus.values(), key=lambda r: -r["sales"])
+        for r in rows:
+            r["unit_cost"] = (costs.get(mk) or {}).get(r["sku"])
+            r["sales"] = round(r["sales"], 2)
+        out.append({"id": mk, "label": MARKETS[mk][0], "currency": MARKETS[mk][2],
+                    "skus": rows})
+    return jsonify({"success": True, "markets": out})
+
+
+@bp.route("/unit-costs", methods=["POST"])
+def unit_costs():
+    """JSON {account_id, unit_costs: {mkt: {sku: cost}}} or multipart CSV upload
+    (sku,unit_cost[,marketplace]) with account_id + marketplace_id."""
+    from utils.yoy_data import save_inputs as save, parse_unit_costs
+    if request.files.get("file"):
+        acct = _account(request.form.get("account_id"))
+        if not acct:
+            return jsonify({"success": False, "error": "Pick a seller account."}), 400
+        raw = request.files["file"].read()
+        text = raw.decode("utf-8-sig", errors="replace")
+        costs = parse_unit_costs(text, request.form.get("marketplace_id")
+                                 or acct.get("marketplace_id"))
+    else:
+        body = request.get_json(silent=True) or {}
+        acct = _account(body.get("account_id"))
+        if not acct:
+            return jsonify({"success": False, "error": "Pick a seller account."}), 400
+        costs = body.get("unit_costs") or {}
+    saved = save(acct["id"], unit_costs=costs)
+    return jsonify({"success": True, "saved": sum(len(v) for v in costs.values()),
+                    "inputs": saved})
 
 
 @bp.route("/import", methods=["POST"])
