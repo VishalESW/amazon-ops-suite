@@ -50,3 +50,34 @@ So the last 2 years come from the API, and each month is saved in `yoy_months`, 
 - Budget actuals (column D) are the sum of each marketplace's net product sales × FX to the home currency. The home currency is the account's own marketplace.
 - FX cells are pre-filled with ECB rates (frankfurter.app) and can be edited.
 - Budget figures (column C, the market table and the seasonality budget) are left as inputs.
+
+## Month cut-off
+
+Transactions are counted in the month of their posted date in the marketplace's own time zone. North America (US, CA, MX) uses Pacific time, the same as Seller Central's reports. Without this, sales from the last hours of each month land in the wrong month.
+
+## Saved inputs (budget, COGS %, FX)
+
+These are stored per account in the app (`settings` scope `yoy:<account_id>`) and written into every new download. They are entered on the YoY page, or loaded from an edited report via "Load from report".
+
+- **Budget** for the report year:
+  - Monthly budget goes in Amazon Total YoY C6:C17 (actuals in D are that year's net product sales × FX).
+  - The yearly budget per marketplace goes in the table under "Budget YYYY".
+  - The seasonality table takes its yearly total and monthly split from the monthly budget.
+- **COGS %**: the "COGS (nn%)" header on each marketplace sheet. COGS = (FBA+FBM sales) × (1 − nn%).
+- **FX**: a saved rate wins; a blank rate means today's ECB rate.
+
+## Product data, unit-cost COGS, Summary tab
+
+- **Per-SKU monthly totals** (`yoy_products`) come from each transaction's item lines, which add up exactly to the transaction. Each item carries its SKU, ASIN and quantity. The same applies to CSV imports (using the sku and quantity columns). Each SKU gets units, sales, promos, returns, returned units, referral fees and FBA fees.
+- **Unit costs** are saved per marketplace and SKU in the app, in that marketplace's currency. They are entered on the YoY page (table or CSV `sku,unit_cost[,marketplace]`), or typed into the Products tab's blue column and loaded back with "Load from report". For months with product data:
+  - COGS = Σ units × unit cost.
+  - SKUs without a cost use sales × (1 − COGS %).
+  - Older months keep the % formula.
+- **Products <Market>** tab: one row per SKU for the report year, compared with the same months last year.
+  - Columns: units, sales, promos, returns, net sales, return %, referral, FBA, unit cost, COGS, contribution (before ads, storage and other account costs), margin, LY units / net sales, YoY %, and monthly net sales.
+- **Summary** tab, first in the workbook:
+  - Year to date vs the same months last year, plus budget YTD, for each metric, in the home currency.
+  - A table by marketplace.
+  - Monthly series with two charts (net sales this year vs last year, total net $).
+  - The top 10 products.
+  - All of it is formulas over Amazon Total YoY and the Products tabs.

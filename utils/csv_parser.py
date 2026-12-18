@@ -29,7 +29,7 @@ COLUMN_MAPPING = {
     'roas': ['Total Return on Advertising Spend (ROAS)', 'ROAS', 'roas'],
     'orders': ['7 Day Total Orders (#)', 'Orders', 'orders', 'Total Orders'],
     'units': ['7 Day Total Units (#)', 'Units', 'units', 'Total Units'],
-    'conversion_rate': ['7 Day Conversion Rate', 'Conversion Rate', 'conversion rate']
+    'conversion_rate': ['7 Day Conversion Rate', 'Conversion Rate', 'conversion rate', 'CVR']
 }
 
 

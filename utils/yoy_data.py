@@ -69,7 +69,7 @@ _SKIP_TYPES = {"Transfer", "Disbursement", "FundTransfer", "ReserveDebit", "Rese
 
 
 # Bump when classification changes: months saved with an older version are re-read.
-CLASSIFIER_VERSION = 3
+CLASSIFIER_VERSION = 5   # 4: local-time months; 5: per-SKU product totals
 # Breakdown leaves that only move money (reserve held/released, payouts, debt repayment)
 _MONEY_MOVE = re.compile(r"reserve|fundtransfer|disbursement|debtpayment|debtrecovery|"
                          r"failedtransfer|paymentstransfer", re.I)
@@ -196,10 +196,100 @@ def classify(tx, acc, order_net, default_net="FBA"):
                 acc["other_costs"] += -v
 
 
+# Seller Central reports each marketplace in its own time zone (all of North America in
+# Pacific time). Months are cut at local midnight so totals line up with Seller Central.
+MARKET_TZ = {
+    "ATVPDKIKX0DER": "America/Los_Angeles", "A2EUQ1WTGCTBG2": "America/Los_Angeles",
+    "A1AM78C64UM0Y8": "America/Los_Angeles", "A2Q3Y263D00KWC": "America/Sao_Paulo",
+    "A1F83G8C2ARO7P": "Europe/London", "A1PA6795UKMFR9": "Europe/Berlin",
+    "A13V1IB3VIYZZH": "Europe/Paris", "APJ6JRA9NG5V4": "Europe/Rome",
+    "A1RKKUPIHCS9HS": "Europe/Madrid", "A1805IZSGTT6HS": "Europe/Amsterdam",
+    "A2NODRKZP88ZB9": "Europe/Stockholm", "A1C3SOZRARQ6R3": "Europe/Warsaw",
+    "AMEN7PMS3EDWL": "Europe/Brussels", "A33AVAJ2PDY3EV": "Europe/Istanbul",
+    "A2VIGQ35RCS4UG": "Asia/Dubai", "A21TJRUUN4KGV": "Asia/Kolkata",
+    "A1VC38T7YXB528": "Asia/Tokyo", "A39IBJ37TRP1C6": "Australia/Sydney",
+    "A19VAU5U5O7RUS": "Asia/Singapore", "A17E79C6D8DWNP": "Asia/Riyadh",
+}
+_TZ_CACHE = {}
+
+
+def _tz(mk):
+    from zoneinfo import ZoneInfo
+    name = MARKET_TZ.get(mk, "UTC")
+    if name not in _TZ_CACHE:
+        try:
+            _TZ_CACHE[name] = ZoneInfo(name)
+        except Exception:  # noqa: BLE001 — no tz database: fall back to UTC
+            _TZ_CACHE[name] = timezone.utc
+    return _TZ_CACHE[name]
+
+
+def _local_month(tx, mk):
+    d = tx.get("postedDate") or ""
+    try:
+        t = datetime.fromisoformat(d.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if t.tzinfo is None:
+        t = t.replace(tzinfo=timezone.utc)
+    t = t.astimezone(_tz(mk))
+    return t.year, t.month
+
+
+PRODUCT_FIELDS = ["units", "sales", "other", "promos", "return_units", "returns",
+                  "referral", "fba"]
+
+
+def _product_ctx(item):
+    for c in item.get("contexts") or []:
+        if c.get("contextType") == "ProductContext" and c.get("sku"):
+            return c
+    return None
+
+
+def classify_items(tx, prods):
+    """Per-SKU totals from a Shipment / Refund's item lines (they add up to the
+    transaction). prods: {sku: {asin, title, units, sales, ...}}."""
+    ttype = tx.get("transactionType")
+    if ttype not in ("Shipment", "Refund") or _related(tx, "DEFERRED_TRANSACTION_ID"):
+        return
+    for it in tx.get("items") or []:
+        ctx = _product_ctx(it)
+        if not ctx:
+            continue
+        p = prods.setdefault(ctx["sku"], {"asin": ctx.get("asin") or "", "title": "",
+                                          **{f: 0.0 for f in PRODUCT_FIELDS}})
+        if not p["title"] and it.get("description"):
+            p["title"] = it["description"][:200]
+        if not p["asin"] and ctx.get("asin"):
+            p["asin"] = ctx["asin"]
+        qty = int(ctx.get("quantityShipped") or 0)
+        p["units" if ttype == "Shipment" else "return_units"] += qty
+        for path, v in _leaves_pl(it.get("breakdowns")):
+            top = path.split("/")[0]
+            sub = "/".join(path.split("/")[1:])
+            if top == "ProductCharges":
+                p["sales" if ttype == "Shipment" else "returns"] += v
+            elif top == "PromoRebates":
+                p["promos"] += v
+            elif top == "AmazonFees":
+                if _REFERRAL.search(sub) or not sub:
+                    p["referral"] += -v
+                elif _FBA_FEE.search(sub):
+                    p["fba"] += -v
+                else:
+                    p["referral"] += -v
+            else:                       # shipping / gift wrap credits
+                p["other"] += v
+
+
 def _month_bounds(y, m):
     start = datetime(y, m, 1, tzinfo=timezone.utc)
     end = datetime(y + (m == 12), (m % 12) + 1, 1, tzinfo=timezone.utc)
     return start, end
+
+
+_PAD = timedelta(hours=14)      # widest local offset from UTC
 
 
 class _Limiter:
@@ -256,9 +346,11 @@ def fetch_month(client, y, m, order_net, default_net="FBA", progress=None, worke
     from concurrent.futures import ThreadPoolExecutor
     start, end = _month_bounds(y, m)
     cap = datetime.now(timezone.utc) - timedelta(minutes=3)
-    complete = end <= cap - timedelta(days=2)      # settled enough to keep
-    end = min(end, cap)
-    out, cur, later = {}, {}, []
+    complete = end + _PAD <= cap - timedelta(days=2)   # settled enough to keep
+    # read a little either side of the UTC month, then keep only transactions whose
+    # posted time falls in this month in their own marketplace's time zone
+    start, end = start - _PAD, min(end + _PAD, cap)
+    out, cur, later, prods = {}, {}, [], {}
     lock = threading.Lock()
     seen = [0]
 
@@ -268,11 +360,12 @@ def fetch_month(client, y, m, order_net, default_net="FBA", progress=None, worke
                 mk = ((tx.get("marketplaceDetails") or {}).get("marketplaceId")
                       or (tx.get("sellingPartnerMetadata") or {}).get("marketplaceId"))
                 mk = _ALIAS.get(mk, mk)
-                if not mk or mk not in MARKETS:
+                if not mk or mk not in MARKETS or _local_month(tx, mk) != (y, m):
                     continue
                 cc = (tx.get("totalAmount") or {}).get("currencyCode")
                 if cc:
                     cur.setdefault(mk, cc)
+                classify_items(tx, prods.setdefault(mk, {}))
                 if tx.get("transactionType") == "Refund" and not _network(tx, order_net):
                     later.append((mk, tx))         # wait until every shipment is known
                     continue
@@ -282,7 +375,7 @@ def fetch_month(client, y, m, order_net, default_net="FBA", progress=None, worke
                 progress(f"{calendar.month_name[m]} {y}: {seen[0]:,} transactions read…")
 
     if end <= start:
-        return out, cur, complete
+        return out, cur, complete, prods
     n = max(1, min(workers * 2, (end - start).days or 1))
     step = (end - start) / n
     windows = [(start + step * i, start + step * (i + 1) if i < n - 1 else end) for i in range(n)]
@@ -294,7 +387,7 @@ def fetch_month(client, y, m, order_net, default_net="FBA", progress=None, worke
             f.result()
     for mk, tx in later:
         classify(tx, out.setdefault(mk, empty()), order_net, default_net)
-    return out, cur, complete
+    return out, cur, complete, prods
 
 
 def sync_api(account_id, client, months_back=24, progress=None, refresh_recent=2):
@@ -323,10 +416,12 @@ def sync_api(account_id, client, months_back=24, progress=None, refresh_recent=2
             progress(f"Reading Amazon finances for {calendar.month_name[m]} {y}…")
         if date(y, m, 1) < oldest:                  # partial month at the 2-year edge
             continue
-        totals, cur, complete = fetch_month(client, y, m, order_net, progress=progress)
+        totals, cur, complete, prods = fetch_month(client, y, m, order_net, progress=progress)
         for mk, data in totals.items():
             data["_v"] = CLASSIFIER_VERSION
             db.yoy_put(account_id, mk, y, m, data, cur.get(mk) or MARKETS[mk][2], "api", complete)
+        for mk, pdata in prods.items():
+            db.yoy_products_put(account_id, mk, y, m, pdata, "api")
 
 
 # ----------------------------------------------------- Seller Central CSV ---
@@ -395,7 +490,9 @@ def parse_csv(text, default_marketplace=None):
     # 'promotional rebates' must not match its tax column; 'other' must be exact
     ix["other"] = next((i for i, c in enumerate(h) if c == "other"), None)
     ix["promo"] = next((i for i, c in enumerate(h) if c == "promotional rebates"), ix["promo"])
-    out = {}
+    out, prods = {}, {}
+    ix["sku"] = _col(h, "sku")
+    ix["qty"] = _col(h, "quantity")
     for r in rows[hi + 1:]:
         if not r or len(r) < len(h) // 2:
             continue
@@ -417,6 +514,21 @@ def parse_csv(text, default_marketplace=None):
         if typ in ("transfer", "debt payment", "debt recovery") or "reserve" in typ \
                 or "reserve" in desc:
             continue                    # money moving to the bank, not sales or costs
+        if typ in ("order", "refund") and (g("sku") or "").strip():
+            p = prods.setdefault((mk, ym[0], ym[1]), {}).setdefault(
+                g("sku").strip(), {"asin": "", "title": (g("desc") or "")[:200],
+                                   **{f: 0.0 for f in PRODUCT_FIELDS}})
+            q = abs(_num(g("qty")))
+            if typ == "order":
+                p["units"] += q
+                p["sales"] += product
+            else:
+                p["return_units"] += q
+                p["returns"] += product
+            p["other"] += ship + gift
+            p["promos"] += promo
+            p["referral"] += -selling
+            p["fba"] += -fbafee
         if typ == "order":
             acc["fba_sales" if fba else "fbm_sales"] += product
         elif typ == "refund":
@@ -441,6 +553,7 @@ def parse_csv(text, default_marketplace=None):
         acc["referral_fees"] += -selling
         acc["fba_fees"] += -fbafee
         acc["other_costs"] += -ofee
+    parse_csv.products = prods          # per-SKU totals of the last parse
     return out
 
 
@@ -450,13 +563,145 @@ def import_csv(account_id, text, default_marketplace=None):
     import db
     have = db.yoy_get(account_id)
     done = []
-    for (mk, y, m), data in sorted(parse_csv(text, default_marketplace).items()):
+    totals = parse_csv(text, default_marketplace)
+    prods = getattr(parse_csv, "products", {})
+    for (mk, y, m), data in sorted(totals.items()):
         cur = have.get((mk, y, m))
         if cur and cur["source"] == "api":
             continue
         db.yoy_put(account_id, mk, y, m, data, MARKETS.get(mk, ("", "", ""))[2], "csv", True)
+        if prods.get((mk, y, m)):
+            db.yoy_products_put(account_id, mk, y, m, prods[(mk, y, m)], "csv")
         done.append((mk, y, m))
     return done
+
+
+# ------------------------------------------------- saved report inputs ------
+# Budget, COGS % and FX are kept per account in the app, so every new download of the
+# report carries them (the workbook is rebuilt from scratch each time).
+#   {"budget": {"2026": {"monthly": [12 x number|None], "markets": {mkt_id: number}}},
+#    "cogs_pct": {mkt_id: 84}, "fx": {"CAD": 0.7312}}
+
+def get_inputs(account_id):
+    import db
+    v = db.get_setting(f"yoy:{account_id}", "inputs", None) or {}
+    v.setdefault("budget", {})
+    v.setdefault("cogs_pct", {})
+    v.setdefault("fx", {})
+    v.setdefault("unit_costs", {})
+    return v
+
+
+def parse_unit_costs(text, default_marketplace=None):
+    """CSV 'sku,unit_cost[,marketplace]' (header optional) -> {mkt_id: {sku: cost}}."""
+    rows = [r for r in csv.reader(io.StringIO(text.lstrip("\ufeff"))) if r and any(c.strip() for c in r)]
+    out = {}
+    by_code = {v[1].lower(): k for k, v in MARKETS.items()}
+    by_code.update({v[0].lower(): k for k, v in MARKETS.items()})
+    by_code.update({k.lower(): k for k in MARKETS})
+    by_code.update({d: k for d, k in _DOMAIN.items()})
+    for r in rows:
+        if len(r) < 2:
+            continue
+        sku, cost = r[0].strip(), _clean_num(r[1])
+        if not sku or cost is None:
+            continue                         # header row or blank cost
+        mk = by_code.get(r[2].strip().lower()) if len(r) > 2 and r[2].strip() else default_marketplace
+        if mk:
+            out.setdefault(mk, {})[sku] = cost
+    return out
+
+
+def _clean_num(v):
+    if v in (None, ""):
+        return None
+    try:
+        return round(float(str(v).replace(",", "").strip()), 4)
+    except ValueError:
+        return None
+
+
+def save_inputs(account_id, year=None, monthly=None, markets=None, cogs_pct=None, fx=None,
+                unit_costs=None):
+    """Merge new values into the saved inputs. None leaves a part unchanged; an empty
+    value inside a part clears that entry."""
+    import db
+    cur = get_inputs(account_id)
+    if year is not None and (monthly is not None or markets is not None):
+        b = cur["budget"].setdefault(str(int(year)), {})
+        if monthly is not None:
+            vals = [_clean_num(x) for x in list(monthly)[:12]]
+            b["monthly"] = vals + [None] * (12 - len(vals))
+        if markets is not None:
+            b["markets"] = {k: _clean_num(v) for k, v in markets.items()
+                            if _clean_num(v) is not None}
+    if cogs_pct is not None:
+        cur["cogs_pct"] = {k: _clean_num(v) for k, v in cogs_pct.items()
+                           if _clean_num(v) is not None and 0 <= _clean_num(v) <= 100}
+    if fx is not None:
+        cur["fx"] = {k.upper(): _clean_num(v) for k, v in fx.items()
+                     if _clean_num(v) not in (None, 0)}
+    if unit_costs is not None:              # {mkt_id: {sku: cost}}; merged per marketplace
+        uc = cur.setdefault("unit_costs", {})
+        for mk, costs in unit_costs.items():
+            m = uc.setdefault(mk, {})
+            for sku, v in (costs or {}).items():
+                n = _clean_num(v)
+                if n is None or n < 0:
+                    m.pop(sku, None)
+                else:
+                    m[sku] = n
+        cur["unit_costs"] = {k: v for k, v in uc.items() if v}
+    db.set_setting(f"yoy:{account_id}", "inputs", cur)
+    return cur
+
+
+def inputs_from_workbook(path):
+    """Read budget / COGS % / FX typed into a previously downloaded report."""
+    from openpyxl import load_workbook
+    wb = load_workbook(path, data_only=False)
+    if "Amazon Total YoY" not in wb.sheetnames:
+        raise ValueError("Not a YoY report (no 'Amazon Total YoY' sheet).")
+    t = wb["Amazon Total YoY"]
+    m = re.search(r"(\d{4})", str(t["C23"].value or ""))
+    year = int(m.group(1)) if m else None
+    num = lambda v: v if isinstance(v, (int, float)) and not isinstance(v, bool) else None
+    monthly = [num(t[f"C{r}"].value) for r in range(6, 18)]
+    by_code = {v[1]: k for k, v in MARKETS.items()}
+    by_code["USA"] = "ATVPDKIKX0DER"
+    markets = {}
+    for r in range(24, 30):
+        code = str(t[f"C{r}"].value or "").strip().upper()
+        if code in by_code and num(t[f"D{r}"].value) is not None:
+            markets[by_code[code]] = num(t[f"D{r}"].value)
+    fx = {}
+    for col in "CDE":
+        lab = str(t[f"{col}2"].value or "")
+        mm = re.match(r"\s*([A-Z]{3})\s*->", lab)
+        if mm and num(t[f"{col}3"].value):
+            fx[mm.group(1)] = num(t[f"{col}3"].value)
+    by_label = {f"Amazon {v[0]}": k for k, v in MARKETS.items()}
+    cogs = {}
+    for ws in wb.worksheets:
+        mk = by_label.get(ws.title)
+        mm = re.search(r"\((\d+(?:\.\d+)?)\s*%\)", str(ws["P4"].value or "")) if mk else None
+        if mm:
+            cogs[mk] = float(mm.group(1))
+    unit_costs = {}
+    by_prod = {f"Products {v[0]}": k for k, v in MARKETS.items()}
+    for ws in wb.worksheets:
+        mk = by_prod.get(ws.title)
+        if not mk:
+            continue
+        for r in range(5, ws.max_row + 1):
+            sku = ws[f"B{r}"].value
+            if sku in (None, "Total"):
+                break
+            cost = num(ws[f"M{r}"].value)
+            if cost is not None:
+                unit_costs.setdefault(mk, {})[str(sku)] = cost
+    return {"year": year, "monthly": monthly, "markets": markets, "fx": fx, "cogs_pct": cogs,
+            "unit_costs": unit_costs}
 
 
 # ------------------------------------------------------------- assemble ---
@@ -480,6 +725,13 @@ def assemble(account_id, account_name, year, home_marketplace=None, progress=Non
                if any(any(abs(v) > 0.005 for v in mo.values())
                       for yr in by_mkt[mk].values() for mo in yr.values())]
     base = MARKETS.get(home_marketplace, ("", "", markets[0]["currency"] if markets else "USD"))[2]
-    return {"meta": {"client": account_name, "year": year, "base_currency": base,
+    prods = {}
+    for (mk, y, m), row in db.yoy_products_get(account_id).items():
+        if y in (year, year - 1):
+            prods.setdefault(mk, {}).setdefault(y, {})[m] = row["data"]
+    for mkd in markets:
+        mkd["products"] = prods.get(mkd["id"], {})       # {year: {month: {sku: {...}}}}
+    return {"inputs": get_inputs(account_id),
+            "meta": {"client": account_name, "year": year, "base_currency": base,
                      "generated": f"{date.today().day} {date.today():%b %Y}"},
             "markets": markets}

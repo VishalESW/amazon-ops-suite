@@ -15,6 +15,7 @@
   </div>
   <div class="flex items-center gap-1 rounded-lg border border-border bg-card p-1 text-sm">
     <button id="navAnalyze" onclick="showView('analyze')" class="rounded-md px-3 py-1.5 font-medium bg-accent text-accent-foreground">Analyze</button>
+    <button id="navNegate" onclick="showView('negate')" class="rounded-md px-3 py-1.5 font-medium text-muted-foreground hover:bg-accent">Negate &amp; refresh</button>
     <button id="navArchive" onclick="showView('archive')" class="rounded-md px-3 py-1.5 font-medium text-muted-foreground hover:bg-accent">Archive</button>
     <button id="navHelp" onclick="showView('help')" class="rounded-md px-3 py-1.5 font-medium text-muted-foreground hover:bg-accent">Help</button>
   </div>
@@ -94,6 +95,62 @@
 </div>
 
 <!-- ARCHIVE VIEW -->
+<div id="view-negate" class="hidden mt-6 space-y-4">
+  <!-- account -->
+  <div class="rounded-xl border border-border bg-card shadow-soft p-5">
+    <div class="flex flex-wrap items-end gap-4">
+      <div class="min-w-[18rem] flex-1">
+        <label class="mb-1.5 block text-xs font-medium text-muted-foreground">AdLabs account</label>
+        <select id="ngProfile" onchange="ngProfileMeta()" class="w-full rounded-md border border-input bg-background px-3 py-2 text-sm"><option value="">Loading accounts…</option></select>
+        <p id="ngProfileMeta" class="mt-1 text-xs text-muted-foreground"></p>
+      </div>
+      <p class="max-w-md text-xs text-muted-foreground">Files built here remember their account; for other files pick the account they belong to.</p>
+    </div>
+  </div>
+
+  <!-- step 2 + 3 -->
+  <div class="rounded-xl border border-border bg-card shadow-soft p-5">
+    <div class="flex items-center gap-2"><span class="grid h-6 w-6 place-items-center rounded-full bg-primary text-xs font-bold text-primary-foreground">1</span><h2 class="font-semibold">Upload the file you marked</h2></div>
+    <p class="mt-1 text-xs text-muted-foreground">Your n-gram file after marking: every search term you marked (<b>NE</b> or <b>NP</b>) in the Search Term table goes in as <b>negative exact</b> for that campaign; every keyword in the <b>Monogram</b>, <b>Bigram</b> and <b>Trigram</b> lists goes in as <b>negative phrase</b>. Nothing is sent until you review and click Apply.</p>
+    <div class="mt-3 flex flex-wrap items-center gap-3">
+      <input id="selFile" type="file" accept=".xlsx" class="text-sm">
+      <button id="planBtn" onclick="ngPlan()" class="rounded-md bg-primary px-4 py-2 text-sm font-semibold text-primary-foreground hover:opacity-90 disabled:opacity-50">Check file</button>
+      <span id="planMsg" class="text-sm text-muted-foreground"></span>
+    </div>
+    <div id="planBox" class="mt-4 hidden">
+      <div id="planStats" class="grid gap-3 grid-cols-2 lg:grid-cols-4"></div>
+      <div class="mt-3 max-h-[28rem] overflow-auto rounded-lg border border-border">
+        <table class="w-full text-xs"><thead class="sticky top-0 bg-card"><tr class="text-left text-muted-foreground">
+          <th class="px-3 py-2">Campaign</th><th class="px-3 py-2">Level</th><th class="px-3 py-2 text-right">Exact</th><th class="px-3 py-2 text-right">Phrase</th><th class="px-3 py-2">Status</th></tr></thead>
+          <tbody id="planBody" class="divide-y divide-border"></tbody></table>
+      </div>
+      <div class="mt-3 flex flex-wrap items-center gap-3">
+        <button id="applyBtn" onclick="ngApply()" class="rounded-md bg-danger px-4 py-2 text-sm font-semibold text-white hover:opacity-90 disabled:opacity-50">Apply negatives in AdLabs</button>
+        <span id="applyMsg" class="text-sm text-muted-foreground"></span>
+      </div>
+      <div id="applyBox" class="mt-3 hidden rounded-lg border border-success/40 bg-success/10 p-4 text-sm"></div>
+    </div>
+  </div>
+
+  <!-- step 4 -->
+  <div class="rounded-xl border border-border bg-card shadow-soft p-5">
+    <div class="flex items-center gap-2"><span class="grid h-6 w-6 place-items-center rounded-full bg-primary text-xs font-bold text-primary-foreground">2</span><h2 class="font-semibold">Get a fresh search-term report</h2></div>
+    <p class="mt-1 text-xs text-muted-foreground">Pulls search terms from AdLabs and builds the n-gram file. Terms and n-grams already negated in a campaign come pre-marked (grey), so you only review what's new.</p>
+    <div class="mt-3 flex flex-wrap items-end gap-3">
+      <div><label class="mb-1 block text-xs text-muted-foreground">From</label><input id="dStart" type="date" class="rounded-md border border-input bg-background px-3 py-2 text-sm"></div>
+      <div><label class="mb-1 block text-xs text-muted-foreground">To</label><input id="dEnd" type="date" class="rounded-md border border-input bg-background px-3 py-2 text-sm"></div>
+      <div class="flex gap-1">
+        <button onclick="ngRange(14)" class="rounded-full border border-border px-3 py-1.5 text-xs hover:bg-accent">14 days</button>
+        <button onclick="ngRange(30)" class="rounded-full border border-border px-3 py-1.5 text-xs hover:bg-accent">30 days</button>
+        <button onclick="ngRange(60)" class="rounded-full border border-border px-3 py-1.5 text-xs hover:bg-accent">60 days</button>
+      </div>
+      <button id="pullBtn" onclick="ngPull()" class="rounded-md bg-primary px-4 py-2 text-sm font-semibold text-primary-foreground hover:opacity-90 disabled:opacity-50">Pull &amp; build n-gram file</button>
+      <span id="pullMsg" class="text-sm text-muted-foreground"></span>
+    </div>
+    <div id="pullBox" class="mt-4 hidden rounded-lg border border-success/40 bg-success/10 p-4 text-sm"></div>
+  </div>
+</div>
+
 <div id="view-archive" class="hidden mt-6">
   <div class="rounded-xl border border-border bg-card shadow-soft">
     <div class="border-b border-border px-5 py-3.5 flex items-center justify-between">
@@ -125,13 +182,82 @@
 let selectedFile=null, lastResult=null;
 
 function showView(v){
-  ['analyze','archive','help'].forEach(x=>{
+  ['analyze','negate','archive','help'].forEach(x=>{
     document.getElementById('view-'+x).classList.toggle('hidden', x!==v);
     const b=document.getElementById('nav'+x.charAt(0).toUpperCase()+x.slice(1));
     b.className='rounded-md px-3 py-1.5 font-medium '+(x===v?'bg-accent text-accent-foreground':'text-muted-foreground hover:bg-accent');
   });
   if(v==='archive') loadArchive();
+  if(v==='negate' && !NG.loaded) ngInit();
 }
+
+// ------------------------------------------------ negate & refresh -------
+const NG={loaded:false, profiles:[], token:null};
+const dl=f=>`/download/${encodeURIComponent(f)}?v=${Date.now()}`;
+function ngInit(){ NG.loaded=true; ngRange(30); ngLoadProfiles(); }
+function ngRange(days){ const e=new Date(); e.setDate(e.getDate()-1); const s=new Date(e); s.setDate(s.getDate()-(days-1));
+  const f=d=>d.toISOString().slice(0,10); document.getElementById('dStart').value=f(s); document.getElementById('dEnd').value=f(e); }
+async function ngLoadProfiles(){
+  try{ const r=await fetch('/ads/profiles').then(r=>r.json());
+    if(!r.success) return ngProfErr(r.error);
+    if(r.profiles) return ngPopulate(r.profiles); ngPollProf(r.job_id);
+  }catch(e){ ngProfErr('Network error'); } }
+async function ngPollProf(id){ try{ const s=await fetch(`/ads/profiles/${id}`).then(r=>r.json()); if(!s.success||s.state==='error') return ngProfErr(s.message||s.error);
+  if(s.state==='done'){ const d=await fetch(`/ads/profiles/${id}/data`).then(r=>r.json()); return ngPopulate(d.profiles||[]); } setTimeout(()=>ngPollProf(id),1500);}catch(e){ setTimeout(()=>ngPollProf(id),2000);} }
+function ngProfErr(m){ document.getElementById('ngProfile').innerHTML='<option value="">Couldn’t load accounts</option>'; document.getElementById('ngProfileMeta').innerHTML=`<span class="text-danger">${esc(m||'Error')}</span> · <button onclick="ngLoadProfiles()" class="underline">Retry</button>`; }
+function ngPopulate(list){ NG.profiles=list||[]; const sel=document.getElementById('ngProfile'); sel.innerHTML='<option value="">Pick an account…</option>'; const byTeam={};
+  NG.profiles.forEach((p,i)=>{ (byTeam[p.team_name]=byTeam[p.team_name]||[]).push({...p,i}); });
+  Object.entries(byTeam).forEach(([t,ps])=>{ const og=document.createElement('optgroup'); og.label=t; ps.forEach(p=>{ const o=document.createElement('option'); o.value=p.i; o.textContent=`${p.name} (${p.country})`; og.appendChild(o); }); sel.appendChild(og); }); }
+function ngProfileMeta(){ const p=ngProf(); document.getElementById('ngProfileMeta').textContent=p?[p.brand,p.country,p.currency].filter(Boolean).join(' · '):''; }
+function ngProf(){ const i=document.getElementById('ngProfile').value; return i===''?null:NG.profiles[+i]; }
+async function ngWait(id, msgEl){
+  while(true){ await new Promise(r=>setTimeout(r,2500));
+    const s=await fetch(`/ngram/job/${id}`).then(r=>r.json()).catch(()=>null); if(!s) continue;
+    if(!s.success) throw new Error(s.error||'Failed'); if(s.message) msgEl.textContent=s.message;
+    if(s.state==='error') throw new Error(s.message||'Failed');
+    if(s.state==='done') return fetch(`/ngram/job/${id}/data`).then(r=>r.json()); } }
+const pill=(t,c)=>`<span class="rounded-full px-2 py-0.5 text-[11px] font-medium ${c}">${t}</span>`;
+async function ngPlan(){
+  const f=document.getElementById('selFile').files[0]; if(!f) return toast('Choose your marked n-gram file','error');
+  const p=ngProf(); const fd=new FormData(); fd.append('file',f);
+  if(p){ fd.append('team_id',p.team_id); fd.append('slug',p.slug); fd.append('profile_name',p.name); }
+  const msg=document.getElementById('planMsg'), btn=document.getElementById('planBtn'); btn.disabled=true; msg.textContent='Uploading…';
+  document.getElementById('planBox').classList.add('hidden'); document.getElementById('applyBox').classList.add('hidden');
+  try{ const r=await fetch('/ngram/negation/plan',{method:'POST',body:fd}).then(r=>r.json()); if(!r.success) throw new Error(r.error);
+    const d=await ngWait(r.job_id,msg); NG.token=d.token; ngRenderPlan(d); msg.textContent=d.profile_name?`Account: ${d.profile_name}`:'';
+  }catch(e){ msg.textContent=''; toast(e.message,'error'); } finally{ btn.disabled=false; } }
+function ngRenderPlan(d){
+  const t=d.plan.totals; document.getElementById('planStats').innerHTML=statCard('Campaigns to update',t.campaigns)+statCard('Negative exact',t.exact)+statCard('Negative phrase',t.phrase)+statCard(t.already?`Need attention · ${t.already} already live`:'Need attention',t.problems);
+  const st={ready:pill('Ready','bg-success/15 text-success'),not_found:pill('Not found','bg-danger/15 text-danger'),ambiguous:pill('Duplicate name','bg-warning/20 text-warning'),skipped:pill('Skipped','bg-muted text-muted-foreground'),nothing:pill('Nothing to send','bg-muted text-muted-foreground')};
+  document.getElementById('planBody').innerHTML=d.plan.items.map(i=>`<tr class="align-top"><td class="px-3 py-2"><div class="font-medium">${esc(i.campaign)}</div>${(i.notes||[]).length?`<details class="mt-1 text-muted-foreground"><summary class="cursor-pointer">${i.notes.length} note(s)</summary>${i.notes.map(n=>`<div>${esc(n.keyword)} — ${esc(n.note)}</div>`).join('')}</details>`:''}
+    ${(i.already||[]).length?`<div class="mt-1 text-muted-foreground">${i.already.length} already blocked at campaign level, skipped</div>`:''}<details class="mt-1 text-muted-foreground"><summary class="cursor-pointer">Keywords</summary>${i.exact.map(k=>`<div>NE · ${esc(k)}</div>`).join('')}${i.phrase.map(k=>`<div>NP · ${esc(k)}</div>`).join('')}</details></td>
+    <td class="px-3 py-2">${esc(i.level||'')}</td><td class="px-3 py-2 text-right num">${i.exact.length}</td><td class="px-3 py-2 text-right num">${i.phrase.length}</td><td class="px-3 py-2">${st[i.status]||esc(i.status)}${i.reason?`<div class="mt-1 text-muted-foreground">${esc(i.reason)}</div>`:''}</td></tr>`).join('');
+  document.getElementById('applyBtn').disabled=!t.campaigns; document.getElementById('planBox').classList.remove('hidden'); }
+async function ngApply(){
+  if(!NG.token) return; const box=document.getElementById('planStats');
+  if(!confirm('Send these negatives to Amazon through AdLabs now? Keywords that already exist are skipped.')) return;
+  const msg=document.getElementById('applyMsg'), btn=document.getElementById('applyBtn'); btn.disabled=true; msg.textContent='Starting…';
+  try{ const r=await fetch('/ngram/negation/apply',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({token:NG.token})}).then(r=>r.json()); if(!r.success) throw new Error(r.error);
+    const d=await ngWait(r.job_id,msg); const s=d.summary; msg.textContent='';
+    const errs=d.campaigns.filter(c=>c.status==='error');
+    document.getElementById('applyBox').innerHTML=`<p class="font-semibold">Negatives applied</p><p class="mt-1">${s.created} created · ${s.already_existed} already existed · ${s.refused} refused${s.unconfirmed?` · ${s.unconfirmed} without a per-keyword receipt`:''}${s.errors?` · <span class="text-danger">${s.errors} campaign(s) failed</span>`:''}</p>
+      ${errs.length?`<ul class="mt-2 list-disc pl-5 text-xs text-danger">${errs.map(c=>`<li>${esc(c.campaign)}: ${esc(c.error||'')}</li>`).join('')}</ul>`:''}
+      <a href="${dl(d.file)}" class="mt-3 inline-flex rounded-md bg-primary px-3 py-1.5 text-xs font-semibold text-primary-foreground">Download results (.xlsx)</a>`;
+    document.getElementById('applyBox').classList.remove('hidden'); NG.token=null; toast('Negatives applied','success');
+  }catch(e){ msg.textContent=''; btn.disabled=false; toast(e.message,'error'); } }
+async function ngPull(){
+  const p=ngProf(); if(!p) return toast('Pick the AdLabs account first','error');
+  const start=document.getElementById('dStart').value, end=document.getElementById('dEnd').value; if(!start||!end||start>end) return toast('Pick a valid date range','error');
+  const msg=document.getElementById('pullMsg'), btn=document.getElementById('pullBtn'); btn.disabled=true; msg.textContent='Starting…'; document.getElementById('pullBox').classList.add('hidden');
+  try{ const r=await fetch('/ngram/adlabs-report',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({team_id:p.team_id, slug:p.slug, profile_name:p.name, start, end})}).then(r=>r.json()); if(!r.success) throw new Error(r.error);
+    const d=await ngWait(r.job_id,msg); msg.textContent=''; const s=d.summary||{};
+    document.getElementById('pullBox').innerHTML=`<p class="font-semibold">N-gram file ready · ${esc(p.name)} · ${start} → ${end}</p>
+      <p class="mt-1">${(s.campaigns_processed||0).toLocaleString()} campaigns · ${(s.total_search_terms||0).toLocaleString()} search terms · ${d.prefilled.terms.toLocaleString()} already-negated terms pre-marked in ${d.prefilled.campaigns} campaigns</p>
+      <div class="mt-3 flex flex-wrap gap-2"><a href="${dl(d.output_file)}" class="rounded-md bg-primary px-3 py-1.5 text-xs font-semibold text-primary-foreground">Download n-gram file</a>
+      <a href="${dl(d.raw_file)}" class="rounded-md border border-border bg-card px-3 py-1.5 text-xs font-semibold">Search-term report</a>
+      ${d.asin_file?`<a href="${dl(d.asin_file)}" class="rounded-md border border-border bg-card px-3 py-1.5 text-xs font-semibold">ASIN report</a>`:''}</div>`;
+    document.getElementById('pullBox').classList.remove('hidden');
+  }catch(e){ msg.textContent=''; toast(e.message,'error'); } finally{ btn.disabled=false; } }
 
 // drag & drop
 const dz=document.getElementById('dropZone');
