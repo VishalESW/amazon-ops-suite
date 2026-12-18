@@ -134,15 +134,17 @@ def fetch_campaigns(client, team_id, profile_id):
 
 def build_plan(selection, campaigns_by_name, existing=None):
     """Match sheets to AdLabs campaigns and apply the rules (no writes). Keywords that
-    are already campaign-level negatives of the same type are left out."""
+    are already live negatives of the same type - at campaign or ad-group level - are left
+    out: the downloaded file pre-fills those (grey), so they must not be sent again."""
     items, unmatched = [], []
     existing = existing or {}
     for name, sel in selection["campaigns"].items():
         rows = campaigns_by_name.get(norm(name)) or []
         exact, phrase, notes = plan_keywords(sel["NE"], sel["NP"])
         live = existing.get(rows[0].get("campaign_name") if len(rows) == 1 else name) or {}
-        live_ne, live_np = live.get("NE_campaign", set()), live.get("NP_campaign", set())
-        # already blocked campaign-wide: same exact negative, or a phrase negative it contains
+        live_ne = live.get(NE, set()) | live.get("NE_campaign", set())
+        live_np = live.get(NP, set()) | live.get("NP_campaign", set())
+        # already live: same exact negative, or a phrase negative it contains
         covered = lambda k: k in live_ne or any(_contains_phrase(k, p) for p in live_np)
         already = [k for k in exact if covered(k)] + [k for k in phrase if k in live_np]
         exact = [k for k in exact if not covered(k)]
@@ -170,13 +172,15 @@ def build_plan(selection, campaigns_by_name, existing=None):
                 item["level"] = "campaign"
         if not (exact or phrase) and item["status"] == "ready":
             item["status"] = "nothing"
-            item["reason"] = "No keywords left after Amazon's limits."
+            item["reason"] = ("Everything marked here is already live in Amazon." if already
+                              else "No keywords left after Amazon's limits.")
         items.append(item)
     totals = {"campaigns": sum(1 for i in items if i["status"] == "ready"),
               "exact": sum(len(i["exact"]) for i in items if i["status"] == "ready"),
               "phrase": sum(len(i["phrase"]) for i in items if i["status"] == "ready"),
               "already": sum(len(i["already"]) for i in items),
-              "problems": sum(1 for i in items if i["status"] not in ("ready",))}
+              "problems": sum(1 for i in items if i["status"] not in ("ready", "nothing"))}
+    items.sort(key=lambda i: i["status"] == "nothing")          # nothing-to-do rows last
     return {"items": items, "totals": totals, "unmatched": unmatched}
 
 
