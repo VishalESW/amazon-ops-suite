@@ -134,17 +134,16 @@ def fetch_campaigns(client, team_id, profile_id):
 
 def build_plan(selection, campaigns_by_name, existing=None):
     """Match sheets to AdLabs campaigns and apply the rules (no writes). Keywords that
-    are already live negatives of the same type - at campaign or ad-group level - are left
-    out: the downloaded file pre-fills those (grey), so they must not be sent again."""
+    are already negated in that campaign (campaign level; for Sponsored Brands, its ad-group
+    negatives) are left out. Ad-group-only negatives in SP campaigns are sent campaign-wide."""
     items, unmatched = [], []
     existing = existing or {}
     for name, sel in selection["campaigns"].items():
         rows = campaigns_by_name.get(norm(name)) or []
         exact, phrase, notes = plan_keywords(sel["NE"], sel["NP"])
         live = existing.get(rows[0].get("campaign_name") if len(rows) == 1 else name) or {}
-        live_ne = live.get(NE, set()) | live.get("NE_campaign", set())
-        live_np = live.get(NP, set()) | live.get("NP_campaign", set())
-        # already live: same exact negative, or a phrase negative it contains
+        live_ne, live_np = live.get("NE_live", set()), live.get("NP_live", set())
+        # already negated in this campaign: same exact negative, or a phrase negative it contains
         covered = lambda k: k in live_ne or any(_contains_phrase(k, p) for p in live_np)
         already = [k for k in exact if covered(k)] + [k for k in phrase if k in live_np]
         exact = [k for k in exact if not covered(k)]
@@ -172,7 +171,7 @@ def build_plan(selection, campaigns_by_name, existing=None):
                 item["level"] = "campaign"
         if not (exact or phrase) and item["status"] == "ready":
             item["status"] = "nothing"
-            item["reason"] = ("Everything marked here is already live in Amazon." if already
+            item["reason"] = ("Everything marked here is already negated in this campaign." if already
                               else "No keywords left after Amazon's limits.")
         items.append(item)
     totals = {"campaigns": sum(1 for i in items if i["status"] == "ready"),
@@ -296,10 +295,16 @@ def existing_negatives(client, team_id, profile_id):
         kind = NE if raw.endswith("EXACT") else NP if raw.endswith("PHRASE") else None
         if kind:
             d = out.setdefault(r.get("campaign_name") or "",
-                               {NE: set(), NP: set(), "NE_campaign": set(), "NP_campaign": set()})
+                               {NE: set(), NP: set(), "NE_campaign": set(), "NP_campaign": set(),
+                                "NE_live": set(), "NP_live": set()})
             d[kind].add(kw)
             if raw.startswith("CAMPAIGN_"):
                 d[f"{kind}_campaign"].add(kw)
+            # "negated in this campaign": campaign-level for Sponsored Products; Sponsored
+            # Brands has no campaign level, so its (all-ad-group) negatives count
+            brands = (r.get("campaign_ad_type_raw") or "").upper() == "BRANDS"
+            if raw.startswith("CAMPAIGN_") or brands:
+                d[f"{kind}_live"].add(kw)
     return out
 
 
@@ -316,15 +321,15 @@ def prefill_for(campaign_terms, negatives):
         if not neg:
             continue
         marks = {}
-        phrases = sorted(neg[NP], key=len)
+        phrases = sorted(neg["NP_live"], key=len)
         for t in terms:
             tl = norm(t)
-            if tl in neg[NE]:
+            if tl in neg["NE_live"]:
                 marks[tl] = NE
             elif any(_contains_phrase(tl, p) for p in phrases):
                 marks[tl] = NP
         lists = {"mono": [], "bi": [], "tri": []}
-        for p in sorted(neg[NP]):
+        for p in sorted(neg["NP_live"]):
             n = len(p.split())
             if n in (1, 2, 3):
                 lists[("mono", "bi", "tri")[n - 1]].append(p)
