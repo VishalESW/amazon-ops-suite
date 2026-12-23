@@ -186,7 +186,8 @@ class SpApiClient:
                                 headers=self._headers(), params=params, timeout=60)
             if resp.status_code >= 400:
                 raise SpApiError(f"fba inventory summaries failed: {resp.status_code} {resp.text}")
-            payload = resp.json().get("payload", {}) or {}
+            body = resp.json() or {}
+            payload = body.get("payload", {}) or {}
             for s in payload.get("inventorySummaries", []) or []:
                 d = s.get("inventoryDetails", {}) or {}
                 reserved = d.get("reservedQuantity", {}) or {}
@@ -216,7 +217,10 @@ class SpApiClient:
                     "afn-future-supply-buyable": 0,
                     "store": "",
                 })
-            token = (payload.get("pagination") or {}).get("nextToken")
+            # nextToken sits at the TOP level of the response (not inside payload);
+            # reading it from payload stopped every call after the first 50 SKUs.
+            token = ((body.get("pagination") or payload.get("pagination") or {})
+                     .get("nextToken"))
             if not token:
                 return rows
 
@@ -523,6 +527,63 @@ def _enrich_fba_from_listings(fba_rows, listings):
         # would wrongly hide real on-hand inventory from the FBA sheet.
 
 
+_QTY_KEYS = ("afn-total-quantity", "afn-fulfillable-quantity", "afn-reserved-quantity",
+             "afn-unsellable-quantity", "afn-inbound-working-quantity",
+             "afn-inbound-shipped-quantity", "afn-inbound-receiving-quantity",
+             "afn-researching-quantity")
+
+
+def _has_stock(row):
+    for k in _QTY_KEYS:
+        try:
+            if float(row.get(k) or 0) > 0:
+                return True
+        except (TypeError, ValueError):
+            pass
+    return False
+
+
+def fetch_live_fba(client, listings):
+    """Complete, current FBA inventory for the seller. Shared by every workspace.
+
+    1. Every page of the unfiltered Inventory API (all FBA SKUs Amazon knows).
+    2. The same API filtered by the seller's listing SKUs — the unfiltered call can
+       silently omit some ASINs, the filtered one catches them. Filtered rows win.
+    3. Drop dead SKUs: not in the listings report AND no stock anywhere (on hand,
+       reserved, inbound, researching). These are deleted/old ASINs.
+    Returns (rows, info) where info = {"api_rows", "by_sku_rows", "dropped"}.
+    """
+    listed = [r.get("seller-sku") for r in listings or [] if r.get("seller-sku")]
+    merged = {}
+    all_rows = client.fetch_fba_inventory_summaries()
+    for r in all_rows:
+        merged[r.get("sku")] = r
+    by_sku = client.fetch_fba_inventory_summaries(skus=listed) if listed else []
+    for r in by_sku:
+        merged[r.get("sku")] = r
+    listed_set = set(listed)
+    rows, dropped = [], []
+    for sku, r in sorted(merged.items(), key=lambda kv: str(kv[0])):
+        if sku in listed_set or _has_stock(r):
+            rows.append(r)
+        else:
+            dropped.append(sku)
+    return rows, {"api_rows": len(all_rows), "by_sku_rows": len(by_sku), "dropped": dropped}
+
+
+def fba_coverage_problems(fba_rows, listings):
+    """Active Amazon-fulfilled listings with no inventory row — should be empty.
+    A non-empty result means the Inventory API answer was incomplete."""
+    have = {r.get("sku") for r in fba_rows}
+    out = []
+    for r in listings or []:
+        chan = (r.get("fulfillment-channel") or "").upper()
+        if ("AMAZON" in chan or chan.startswith("AFN")) and \
+                (r.get("status") or "").lower() == "active" and r.get("seller-sku") not in have:
+            out.append(r.get("seller-sku"))
+    return out
+
+
 def pull_inventory_reports(client: SpApiClient, progress=None):
     """Pull the three reports the inventory workbook needs.
 
@@ -549,9 +610,14 @@ def pull_inventory_reports(client: SpApiClient, progress=None):
     # SKUs; listings fill the display columns (your-price, mfn/afn-listing-exists).
     try:
         note("Loading live FBA inventory (Inventory API)…")
-        fba = client.fetch_fba_inventory_summaries()
+        fba, info = fetch_live_fba(client, listings)
         _enrich_fba_from_listings(fba, listings)
-        note(f"FBA inventory loaded ({len(fba)} SKUs, live).")
+        note(f"FBA inventory loaded ({len(fba)} SKUs, live; "
+             f"{len(info['dropped'])} deleted SKUs with no stock left out).")
+        missing = fba_coverage_problems(fba, listings)
+        if missing:
+            note(f"Warning: {len(missing)} active FBA listings have no inventory from "
+                 f"Amazon: {', '.join(missing[:5])}")
     except SpApiError:
         note("Inventory API unavailable — falling back to the FBA report…")
         fba = None

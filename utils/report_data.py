@@ -353,7 +353,7 @@ def assemble_report(team_id, slug, profile_name, year, month, brand="", progress
                 if asin and (asin not in sku_by_asin or not is_fbm):
                     sku_by_asin[asin] = sku
             try:
-                fba_rows = client.fetch_fba_inventory_summaries(skus=skus)
+                fba_rows, _ = spapi_client.fetch_live_fba(client, listings)
             except Exception:  # noqa: BLE001
                 fba_rows = []
     else:
