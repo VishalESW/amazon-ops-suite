@@ -66,12 +66,16 @@ def parse_selection(path):
                 if flag in (NE, NP):          # any marked search term -> negative exact
                     ne.add(norm(term))
                     flags[norm(term)] = flag
-        # Monogram / Bigram / Trigram lists: header with "(Add keywords to negate)" below
+        # Monogram / Bigram / Trigram lists (far right). The n-gram TABLES carry the same
+        # titles but have an "N-gram" header row just below them; a list never does. The
+        # "(Add keywords to negate)" hint row is NOT required: users often type the first
+        # keyword over it, so reading starts right under the title and skips the hint.
         for r in range(1, min(ws.max_row, 20) + 1):
             for c in range(1, ws.max_column + 1):
-                if str(ws.cell(r, c).value or "").strip() in REF_HEADERS and \
-                        str(ws.cell(r + 1, c).value or "").startswith("(Add keywords"):
-                    for rr in range(r + 2, ws.max_row + 1):
+                if str(ws.cell(r, c).value or "").strip() in REF_HEADERS and not any(
+                        str(ws.cell(r + k, c).value or "").strip() == "N-gram"
+                        for k in (1, 2, 3)):
+                    for rr in range(r + 1, ws.max_row + 1):
                         v = ws.cell(rr, c).value
                         if v in (None, "") or str(v).strip().startswith("("):
                             continue
