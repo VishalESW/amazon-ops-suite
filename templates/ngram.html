@@ -135,7 +135,7 @@
   <!-- step 4 -->
   <div class="rounded-xl border border-border bg-card shadow-soft p-5">
     <div class="flex items-center gap-2"><span class="grid h-6 w-6 place-items-center rounded-full bg-primary text-xs font-bold text-primary-foreground">2</span><h2 class="font-semibold">Get a fresh search-term report</h2></div>
-    <p class="mt-1 text-xs text-muted-foreground">Pulls search terms from AdLabs and builds the n-gram file. Terms and n-grams already negated in a campaign come pre-marked (grey), so you only review what's new.</p>
+    <p class="mt-1 text-xs text-muted-foreground">Pulls search terms from AdLabs and builds the n-gram file. Terms and n-grams already negated in a campaign come pre-marked (grey), so you only review what's new. Add the previous n-gram file you marked and its NE/NP marks and Monogram/Bigram/Trigram keywords are copied into the new file too (matched by campaign name).</p>
     <div class="mt-3 flex flex-wrap items-end gap-3">
       <div><label class="mb-1 block text-xs text-muted-foreground">From</label><input id="dStart" type="date" class="rounded-md border border-input bg-background px-3 py-2 text-sm"></div>
       <div><label class="mb-1 block text-xs text-muted-foreground">To</label><input id="dEnd" type="date" class="rounded-md border border-input bg-background px-3 py-2 text-sm"></div>
@@ -144,6 +144,8 @@
         <button onclick="ngRange(30)" class="rounded-full border border-border px-3 py-1.5 text-xs hover:bg-accent">30 days</button>
         <button onclick="ngRange(60)" class="rounded-full border border-border px-3 py-1.5 text-xs hover:bg-accent">60 days</button>
       </div>
+      <div><label class="mb-1 block text-xs text-muted-foreground">Previous n-gram file you negated (optional)</label>
+        <input id="prevFile" type="file" accept=".xlsx" class="block text-xs file:mr-2 file:rounded-md file:border file:border-border file:bg-card file:px-3 file:py-1.5 file:text-xs file:font-semibold"></div>
       <button id="pullBtn" onclick="ngPull()" class="rounded-md bg-primary px-4 py-2 text-sm font-semibold text-primary-foreground hover:opacity-90 disabled:opacity-50">Pull &amp; build n-gram file</button>
       <span id="pullMsg" class="text-sm text-muted-foreground"></span>
     </div>
@@ -249,10 +251,13 @@ async function ngPull(){
   const p=ngProf(); if(!p) return toast('Pick the AdLabs account first','error');
   const start=document.getElementById('dStart').value, end=document.getElementById('dEnd').value; if(!start||!end||start>end) return toast('Pick a valid date range','error');
   const msg=document.getElementById('pullMsg'), btn=document.getElementById('pullBtn'); btn.disabled=true; msg.textContent='Starting…'; document.getElementById('pullBox').classList.add('hidden');
-  try{ const r=await fetch('/ngram/adlabs-report',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({team_id:p.team_id, slug:p.slug, profile_name:p.name, start, end})}).then(r=>r.json()); if(!r.success) throw new Error(r.error);
+  const fd=new FormData(); fd.append('team_id',p.team_id); fd.append('slug',p.slug); fd.append('profile_name',p.name||''); fd.append('start',start); fd.append('end',end);
+  const pf=document.getElementById('prevFile').files[0]; if(pf) fd.append('previous',pf);
+  try{ const r=await fetch('/ngram/adlabs-report',{method:'POST',body:fd}).then(r=>r.json()); if(!r.success) throw new Error(r.error);
     const d=await ngWait(r.job_id,msg); msg.textContent=''; const s=d.summary||{};
     document.getElementById('pullBox').innerHTML=`<p class="font-semibold">N-gram file ready · ${esc(p.name)} · ${start} → ${end}</p>
       <p class="mt-1">${(s.campaigns_processed||0).toLocaleString()} campaigns · ${(s.total_search_terms||0).toLocaleString()} search terms · ${d.prefilled.terms.toLocaleString()} already-negated terms pre-marked in ${d.prefilled.campaigns} campaigns</p>
+      ${d.prefilled.previous_campaigns?`<p class="mt-1">From your previous file: ${d.prefilled.carried.toLocaleString()} marks/keywords copied · ${d.prefilled.previous_matched} of ${d.prefilled.previous_campaigns} campaigns found in this report${d.prefilled.previous_matched<d.prefilled.previous_campaigns?' (the others had no search terms in these dates)':''}</p>`:''}
       <div class="mt-3 flex flex-wrap gap-2"><a href="${dl(d.output_file)}" class="rounded-md bg-primary px-3 py-1.5 text-xs font-semibold text-primary-foreground">Download n-gram file</a>
       <a href="${dl(d.raw_file)}" class="rounded-md border border-border bg-card px-3 py-1.5 text-xs font-semibold">Search-term report</a>
       ${d.asin_file?`<a href="${dl(d.asin_file)}" class="rounded-md border border-border bg-card px-3 py-1.5 text-xs font-semibold">ASIN report</a>`:''}</div>`;

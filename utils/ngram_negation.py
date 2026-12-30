@@ -47,6 +47,7 @@ def parse_selection(path):
             continue
         name = a1[len("Campaign:"):].strip()
         ne, np_ = set(), set()
+        flags, lists = {}, {"mono": [], "bi": [], "tri": []}
         # Search Term table: header row holds "Search Term" ... "NE/NP"
         hdr = term_col = flag_col = None
         for r in range(1, min(ws.max_row, 20) + 1):
@@ -64,6 +65,7 @@ def parse_selection(path):
                 flag = str(ws.cell(r, flag_col).value or "").strip().upper().replace(" ", "")
                 if flag in (NE, NP):          # any marked search term -> negative exact
                     ne.add(norm(term))
+                    flags[norm(term)] = flag
         # Monogram / Bigram / Trigram lists: header with "(Add keywords to negate)" below
         for r in range(1, min(ws.max_row, 20) + 1):
             for c in range(1, ws.max_column + 1):
@@ -76,10 +78,14 @@ def parse_selection(path):
                         if str(v).strip().lower().startswith("keyword (will go"):
                             continue          # the example placeholder text
                         np_.add(norm(v))
+                        key = {"monogram": "mono", "bigram": "bi", "trigram": "tri"}.get(
+                            str(ws.cell(r, c).value).strip().lower())
+                        if key and norm(v) not in lists[key]:
+                            lists[key].append(norm(v))
         ne.discard("")
         np_.discard("")
         if ne or np_:
-            out[name] = {"NE": ne, "NP": np_, "sheet": ws.title}
+            out[name] = {"NE": ne, "NP": np_, "sheet": ws.title, "flags": flags, "lists": lists}
     return {"meta": meta, "campaigns": out}
 
 
@@ -335,6 +341,35 @@ def prefill_for(campaign_terms, negatives):
                 lists[("mono", "bi", "tri")[n - 1]].append(p)
         out[camp] = {"terms": marks, **lists}
     return out
+
+
+def carry_forward(prefill, previous, campaign_terms):
+    """Merge the user's marks from a previously negated n-gram file into the new
+    file's pre-fill. previous: parse_selection(...)["campaigns"].
+
+    - search terms marked NE/NP before keep their mark when they appear again
+    - Monogram/Bigram/Trigram keywords are carried into the same lists
+    Only exact terms and keywords are copied; nothing new is inferred from them.
+    Returns the number of (term marks + list keywords) added."""
+    added = 0
+    for camp, terms in campaign_terms.items():
+        prev = previous.get(camp)
+        if not prev:
+            continue
+        dst = prefill.setdefault(camp, {"terms": {}, "mono": [], "bi": [], "tri": []})
+        for key in ("mono", "bi", "tri"):
+            dst.setdefault(key, [])
+            for kw in prev.get("lists", {}).get(key, []):
+                if kw not in dst[key]:
+                    dst[key].append(kw)
+                    added += 1
+        flags = prev.get("flags") or {}
+        for t in terms:
+            tl = norm(t)
+            if tl in flags and tl not in dst["terms"]:
+                dst["terms"][tl] = flags[tl]
+                added += 1
+    return added
 
 
 # ------------------------------------------------ search terms from AdLabs ---

@@ -367,10 +367,33 @@ def _negation_results_xlsx(saved, results):
 @bp.route("/ngram/adlabs-report", methods=["POST"])
 def adlabs_report():
     """Pull search terms from AdLabs for a date range and build the n-gram file,
-    pre-filled with negatives that are already live."""
+    pre-filled with negatives that are already live - plus, optionally, the marks the
+    user made in a previous n-gram file (multipart field "previous")."""
     from config import cfg
     from utils import jobs
-    body = request.get_json(silent=True) or {}
+    body = request.get_json(silent=True) or request.form.to_dict() or {}
+    previous = None
+    up = request.files.get("previous")
+    if up and up.filename:
+        if not up.filename.lower().endswith(".xlsx"):
+            return jsonify({"success": False,
+                            "error": "The previous n-gram file must be an .xlsx file."}), 400
+        from utils import ngram_negation as N
+        tmp = os.path.join(cfg.UPLOAD_FOLDER, f"prev_{uuid.uuid4().hex}.xlsx")
+        up.save(tmp)
+        try:
+            previous = N.parse_selection(tmp)["campaigns"]
+        except Exception:  # noqa: BLE001
+            return jsonify({"success": False, "error": "Couldn't read the previous n-gram "
+                            "file. Upload the .xlsx this app built."}), 400
+        finally:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+        if not previous:
+            return jsonify({"success": False, "error": "No NE/NP marks or Monogram/Bigram/"
+                            "Trigram keywords found in the previous file."}), 400
     team_id, slug = body.get("team_id"), (body.get("slug") or "").strip()
     start, end = (body.get("start") or "").strip(), (body.get("end") or "").strip()
     if not team_id or not slug:
@@ -393,6 +416,10 @@ def adlabs_report():
         negs = N.existing_negatives(client, tid, pid)
         terms = df.groupby("campaign")["search_term"].apply(list).to_dict()
         prefill = N.prefill_for(terms, negs)
+        carried = 0
+        if previous:
+            progress("Copying your marks from the previous file…")
+            carried = N.carry_forward(prefill, previous, terms)
         progress("Building the n-gram file…")
         meta = {"team_id": tid, "profile_id": pid, "slug": slug, "profile_name": profile_name,
                 "start": start, "end": end, "source": "AdLabs"}
@@ -402,7 +429,10 @@ def adlabs_report():
             raise RuntimeError(res.get("error") or "N-gram processing failed.")
         res["raw_file"] = _raw_export(df, prefill, profile_name, start, end)
         res["prefilled"] = {"campaigns": len(prefill),
-                            "terms": sum(len(v["terms"]) for v in prefill.values())}
+                            "terms": sum(len(v["terms"]) for v in prefill.values()),
+                            "carried": carried,
+                            "previous_campaigns": len(previous or {}),
+                            "previous_matched": len(set(previous or {}) & set(terms))}
         return res
 
     return jsonify({"success": True, "job_id": jobs.start(work)})
